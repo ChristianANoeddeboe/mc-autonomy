@@ -6,7 +6,8 @@
 	"environment": "*",
 	"entrypoints": {
 		"fabric-client-gametest": [
-			"dev.mcc.test.CompanionClientGameTest"
+			"dev.mcc.test.CompanionClientGameTest",
+			"dev.mcc.test.TerrainClientGameTest"
 		]
 	},
 	"depends": {

@@ -65,7 +65,7 @@ testing.
 
 | `llm.mode` | Backend |
 |---|---|
-| `http` (default) | Any OpenAI-compatible `/v1/chat/completions` endpoint: `baseUrl`, `model`, `apiKey`. The default points at a local Ollama. |
+| `http` (default) | Any OpenAI-compatible `/v1/chat/completions` endpoint: `baseUrl`, `model`, `apiKey`. The default points at a local Ollama. For a thinking model set `reasoningEffort` to `none`, or replies can exceed `timeoutMs`. |
 | `pi` | Shells out to the `pi` coding-agent CLI in one-shot mode with all tools disabled, using pi's own login. `piModel` picks the model (empty = pi's default), e.g. `anthropic/claude-haiku-5-5`. |
 | `mock` | Scripted replies for tests (`mockScript`). |
 | `off` | No model; fallback planner only. |
@@ -92,7 +92,10 @@ companion renders, answers a chat request by gathering and delivering logs,
 follows and rejoins its owner, crafts with real recipes, kills a hostile while
 on guard, and survives a save and reload. Add `-PmccPi=<pi model>` to also run
 three requests through the real `pi` backend, including one that can only be
-answered from the conversation history.
+answered from the conversation history; `-PmccHttp=<model>` does the same against
+a local Ollama. A second test plays in a generated forest: felling whole trees,
+following over uneven ground, digging for stone and leaving a built wall alone.
+On a machine without a display, prefix the command with `xvfb-run -a`.
 
 `scripts/smoke.sh` and `scripts/walkthrough.sh` are older headless-server gates.
 They delete `run/saves` and expect mock scripts that are not in the repository;

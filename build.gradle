@@ -39,6 +39,10 @@ loom {
 				property("mcc.test.pi", "true")
 				property("mcc.test.piModel", project.property("mccPi").toString())
 			}
+			// -PmccHttp=<model>: the same phase against the configured-by-default local endpoint (Ollama).
+			if (it.name == "clientGameTest" && project.hasProperty("mccHttp")) {
+				property("mcc.test.httpModel", project.property("mccHttp").toString())
+			}
 		}
 	}
 }

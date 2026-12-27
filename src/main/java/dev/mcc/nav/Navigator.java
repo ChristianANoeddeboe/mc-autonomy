@@ -38,6 +38,8 @@ public final class Navigator {
 	private int ageTicks;
 	private BlockPos lastPos;
 	private int noProgressTicks;
+	/** Where the last finished-but-not-arrived path ended. */
+	private BlockPos deadEnd;
 
 	public Navigator(CompanionEntity entity) {
 		this.entity = entity;
@@ -75,6 +77,7 @@ public final class Navigator {
 		this.repaths = 0;
 		this.ageTicks = 0;
 		this.noProgressTicks = 0;
+		this.deadEnd = null;
 		this.lastPos = entity.blockPosition();
 		this.status = NavStatus.MOVING;
 	}
@@ -117,6 +120,11 @@ public final class Navigator {
 			}
 			repath(true);
 		} else if (ageTicks % FOLLOW_REPATH_TICKS == 0 && (followTarget != null || nav.isDone())) {
+			if (followTarget == null) {
+				// a fresh path that ends where the last one did: this is as close as walking gets
+				if (!teleportAllowed && here.equals(deadEnd)) return finish(NavStatus.NO_PATH);
+				deadEnd = here;
+			}
 			repath(false);
 		}
 		return status;

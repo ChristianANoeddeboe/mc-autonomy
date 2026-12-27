@@ -12,12 +12,17 @@ everything; the working tree is clean.
 
 It builds and is playable. Verified by tooling, not by a human play session:
 
-- `./gradlew build` — compiles, 77 unit tests pass.
+- `./gradlew build` — compiles, 78 unit tests pass.
 - `./gradlew runClientGameTest` — end-to-end in a real client with an integrated
   server (`src/gametest/java/dev/mcc/test/CompanionClientGameTest.java`): the
   companion renders, a chat request is planned and delivered, it follows and
   leash-teleports, crafts from real recipes, kills a husk on guard, and comes
   back after save/reload with inventory, owner and conversation memory.
+- The same command then runs `TerrainClientGameTest` in a generated forest
+  (fixed seed): fells whole trunks, gathers 24 logs across several trees,
+  follows on foot over uneven ground, digs down to and mines stone, refuses to
+  break a planks wall around its target, and serves a chat request.
+- `-PmccHttp=mc-companion:9b` runs three requests through a local Ollama.
 - Adding `-PmccPi=anthropic/claude-haiku-5-5` runs three requests through the
   real `pi` backend. Those are metered model calls on the owner's account.
 
@@ -25,8 +30,9 @@ Not verified at all:
 
 - A dedicated server. `run/headless/eula.txt` is not accepted, so the server
   stops right after mod init. Accepting the EULA is the owner's decision.
-- Normal terrain. The game test world is flat; pathfinding, tree gathering and
-  mining have never run in a generated survival world.
+- Terrain other than one oak forest: mountains, caves, water crossings, jungle
+  or fancy oaks with logs higher than arm's reach (it does not pillar up; those
+  logs count as unreachable).
 - Cross-dimension leash teleport, item drops on death, fighting back outside
   guard mode, `SHELTER` (beds), `GIVE` to a chest, `MOVE_TO` from the LLM.
 
@@ -38,26 +44,21 @@ fresh checkout the config is generated with the shipped default (`http`, a local
 Ollama), so set those two keys again if the `pi` CLI is what is available.
 There is no Ollama on the owner's machine. Java 25 is required.
 
+The owner's home server VM is a second checkout (`~/mc-autonomy`). There the
+backend is a local Ollama, not `pi`: `llm.mode` `http`, `llm.model`
+`mc-companion:9b`, `llm.reasoningEffort` `none` (with thinking on, replies take
+30-60 s). That model is `qwen3.5:9b` with `PARAMETER num_ctx 4096`: at the
+default 64k context it does not fit next to the other GPU users there, spills
+to the CPU and times out. JDK 25 is in `~/.local/jdk-25` (set `JAVA_HOME`); run the game tests
+with `xvfb-run -a -s "-screen 0 1280x720x24"`.
+
 `runClientGameTest` opens a game window on the desktop for about a minute.
 
 ## Next action
 
-Extend the client game test to cover the untested paths, starting with real
-terrain, and fix what breaks:
-
-1. Add a second world to `CompanionClientGameTest` with default world
-   generation (see `TestWorldBuilder.setUseConsistentSettings` /
-   `adjustSettings`), find a tree with a block scan, and ask the companion for
-   logs. Expect problems in `GatherGoal` and `Navigator` (leaves in the way,
-   logs above reach, uneven ground).
-2. Add checks for: inventory dropped on death, fighting back when hit while in
-   follow mode, `GIVE` with `target=chest`, `SHELTER` with a bed at night.
-
-Why this first: every behaviour so far was only exercised on a superflat
-world, and those are the paths a real play session hits immediately.
-
-Confirm the order with the owner before starting; they may prefer to play-test
-by hand first.
+Extend `CompanionClientGameTest` with the remaining untested behaviour and fix
+what breaks: inventory dropped on death, fighting back when hit while in follow
+mode, `GIVE` with `target=chest`, `SHELTER` with a bed at night.
 
 ## Open threads
 

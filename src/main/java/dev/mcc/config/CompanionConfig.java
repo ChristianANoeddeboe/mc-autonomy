@@ -246,6 +246,8 @@ public final class CompanionConfig {
 		public String baseUrl = "http://127.0.0.1:11434";
 		public String model = "llama3.1";
 		public String apiKey = "";
+		/** mode "http": sent as reasoning_effort when set. "none" stops thinking models from thinking past the timeout. */
+		public String reasoningEffort = "";
 		public int timeoutMs = 8000;
 		/**
 		 * Unprompted re-planning every periodicTicks. Off by default: it replaces
@@ -280,6 +282,7 @@ public final class CompanionConfig {
 			}
 			if (piCommand == null || piCommand.isBlank()) piCommand = "pi";
 			if (piModel == null) piModel = "";
+			if (reasoningEffort == null) reasoningEffort = "";
 			piTimeoutMs = Math.max(1000, Math.min(300000, piTimeoutMs));
 			timeoutMs = Math.max(250, Math.min(60000, timeoutMs));
 			periodicTicks = Math.max(20, periodicTicks);

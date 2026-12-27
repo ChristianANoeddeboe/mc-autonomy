@@ -31,7 +31,7 @@ import org.slf4j.LoggerFactory;
  *  1. a spawned companion reaches the client and has a renderer (no render crash),
  *  2. chat addressed to it goes chat -> brain -> (mock LLM) -> plan -> gather -> give,
  *     and the logs end up in the player's inventory,
- *  3. (opt-in, -PmccPi=<model>) the same loop with the real pi backend, and a
+ *  3. (opt-in, -PmccPi=<model> or -PmccHttp=<model>) the same loop with a real model, and a
  *     question it can only answer from the conversation history,
  *  4. it follows its owner on foot and rejoins by teleport when left behind,
  *  5. crafting uses real recipes and consumes ingredients,
@@ -79,11 +79,19 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 				"it took the three nearest logs and left the fourth");
 			shot(context, "mcc-2-after-give");
 
-			// 3) real model through pi (opt-in: costs one model call)
-			if (Boolean.getBoolean("mcc.test.pi")) {
+			// 3) real model through pi (opt-in: metered calls) or a local http endpoint
+			String httpModel = System.getProperty("mcc.test.httpModel", "");
+			if (Boolean.getBoolean("mcc.test.pi") || !httpModel.isEmpty()) {
+				String backend = httpModel.isEmpty() ? "pi" : "http";
 				String model = System.getProperty("mcc.test.piModel", "");
-				server.runOnServer(s -> CompanionConfig.get().llm.piModel = model.equals("true") ? "" : model);
-				server.runCommand("execute as @p run mc-companion llm pi");
+				server.runOnServer(s -> {
+					CompanionConfig.LlmGroup llm = CompanionConfig.get().llm;
+					llm.piModel = model.equals("true") ? "" : model;
+					llm.model = httpModel;
+					llm.reasoningEffort = "none";
+					llm.timeoutMs = 60000; // the first call may have to load the model
+				});
+				server.runCommand("execute as @p run mc-companion llm " + backend);
 				for (int i = 0; i < 4; i++) {
 					// beside the first column: gathering scans around wherever the companion currently is
 					server.runCommand("setblock " + (x + 10) + " " + (y + i) + " " + (z + 8) + " minecraft:oak_log");
@@ -91,8 +99,8 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 				int before = server.computeOnServer(CompanionClientGameTest::logs);
 				context.runOnClient(mc -> mc.player.connection.sendChat(
 					"companion: nice work! could you chop two more of those logs and bring them to me?"));
-				await(context, server, s -> logs(s) >= before + 2, 120, "player received 2 more oak logs via pi");
-				shot(context, "mcc-2b-after-pi");
+				await(context, server, s -> logs(s) >= before + 2, 120, "player received 2 more oak logs via " + backend);
+				shot(context, "mcc-2b-after-llm");
 
 				// conversation memory: the second question can only be answered from the first message
 				int said = server.computeOnServer(s -> companion(s).memory().lines().size());
@@ -162,11 +170,11 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 		}
 	}
 
-	private static ServerPlayer player(MinecraftServer s) {
+	static ServerPlayer player(MinecraftServer s) {
 		return s.getPlayerList().getPlayers().get(0);
 	}
 
-	private static CompanionEntity companion(MinecraftServer s) {
+	static CompanionEntity companion(MinecraftServer s) {
 		ServerPlayer pl = player(s);
 		return CompanionManager.forOwner(pl.getUUID()).orElse(null);
 	}
@@ -180,13 +188,13 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 	}
 
 	/** Distance between the player and their companion. */
-	private static double gap(MinecraftServer s) {
+	static double gap(MinecraftServer s) {
 		CompanionEntity c = companion(s);
 		return c == null || c.level() != player(s).level() ? Double.MAX_VALUE : c.distanceTo(player(s));
 	}
 
 	/** How many of an item the companion carries (inventory + main hand). */
-	private static int has(MinecraftServer s, Item item) {
+	static int has(MinecraftServer s, Item item) {
 		CompanionEntity c = companion(s);
 		return c.inventory().count(item) + (c.getMainHandItem().is(item) ? c.getMainHandItem().getCount() : 0);
 	}
@@ -205,7 +213,7 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 	}
 
 	/** How many of an item the player holds. */
-	private static int count(MinecraftServer s, Item item) {
+	static int count(MinecraftServer s, Item item) {
 		var inv = player(s).getInventory();
 		int n = 0;
 		for (int i = 0; i < inv.getContainerSize(); i++) {
@@ -215,7 +223,7 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 	}
 
 	/** Tick the game until the server-side condition holds, bounded by wall-clock time (LLM replies are real-time). */
-	private static void await(ClientGameTestContext context, TestServerContext server,
+	static void await(ClientGameTestContext context, TestServerContext server,
 			Predicate<MinecraftServer> cond, int wallSeconds, String what) {
 		long deadline = System.nanoTime() + wallSeconds * 1_000_000_000L;
 		while (System.nanoTime() < deadline) {
@@ -235,12 +243,12 @@ public class CompanionClientGameTest implements FabricClientGameTest {
 		throw new AssertionError("[MCC-TEST] FAIL " + what + " (timed out after " + wallSeconds + "s; " + state + ")");
 	}
 
-	private static void check(boolean ok, String what) {
+	static void check(boolean ok, String what) {
 		if (!ok) throw new AssertionError("[MCC-TEST] FAIL " + what);
 		LOG.info("[MCC-TEST] PASS {}", what);
 	}
 
-	private static void shot(ClientGameTestContext context, String name) {
+	static void shot(ClientGameTestContext context, String name) {
 		Path path = context.takeScreenshot(name);
 		LOG.info("[MCC-TEST] screenshot {}", path.toAbsolutePath());
 	}
