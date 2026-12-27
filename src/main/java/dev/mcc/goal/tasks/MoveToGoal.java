@@ -5,7 +5,6 @@ import dev.mcc.entity.CompanionEntity;
 import dev.mcc.goal.GoalSpec;
 import dev.mcc.goal.GoalTask;
 import dev.mcc.goal.TaskStatus;
-import java.util.Map;
 import net.minecraft.core.BlockPos;
 
 /** Navigate to a fixed BlockPos. DONE on arrival, FAILED on no-path. */
@@ -25,10 +24,11 @@ public final class MoveToGoal implements GoalTask {
 	}
 
 	@Override public TaskStatus tick(CompanionEntity e) {
-		return switch (e.navigator().tick()) {
+		return switch (e.navigator().status()) {
 			case ARRIVED -> TaskStatus.DONE;
 			case NO_PATH -> TaskStatus.FAILED;
-			default -> TaskStatus.RUNNING;
+			case IDLE -> { e.navigator().goTo(target, reachDist); yield TaskStatus.RUNNING; }
+			case MOVING -> TaskStatus.RUNNING;
 		};
 	}
 
@@ -37,7 +37,11 @@ public final class MoveToGoal implements GoalTask {
 	}
 
 	@Override public String progress() {
-		return "MOVE_TO " + target;
+		return "MOVE_TO " + target.getX() + "," + target.getY() + "," + target.getZ();
+	}
+
+	@Override public String failure() {
+		return "I can't find a way to " + target.getX() + ", " + target.getY() + ", " + target.getZ();
 	}
 
 	@Override public GoalSpec spec() { return spec; }

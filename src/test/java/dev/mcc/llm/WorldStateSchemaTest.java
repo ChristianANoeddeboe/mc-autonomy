@@ -30,6 +30,27 @@ class WorldStateSchemaTest {
 		assertEquals("dflt", JsonParser.parseString(reply).getAsJsonObject().get("say").getAsString());
 	}
 
+	@Test void overlongPayloadDropsOldestHistoryBeforeAnythingElse() {
+		JsonObject o = JsonParser.parseString("{\"pos\":\"0,0,0\",\"nearbyBlocks\":[{\"block\":\"minecraft:oak_log\",\"count\":5}],"
+			+ "\"inventory\":[{\"item\":\"minecraft:bread\",\"count\":2}],\"history\":[]}").getAsJsonObject();
+		for (int i = 0; i < 6; i++) {
+			JsonObject h = new JsonObject();
+			h.addProperty("who", "owner");
+			h.addProperty("text", "line " + i + " " + "x".repeat(100));
+			o.getAsJsonArray("history").add(h);
+		}
+		int withTwoLines = 400;
+		WorldStateBuilder.truncate(o, withTwoLines);
+
+		assertTrue(o.toString().length() <= withTwoLines);
+		var history = o.getAsJsonArray("history");
+		assertTrue(history.size() >= 1 && history.size() < 6, "some history dropped, not all");
+		assertTrue(history.get(history.size() - 1).getAsJsonObject().get("text").getAsString().startsWith("line 5"),
+			"the newest line survives");
+		assertEquals(1, o.getAsJsonArray("nearbyBlocks").size(), "nearby blocks untouched while history could give way");
+		assertEquals(1, o.getAsJsonArray("inventory").size());
+	}
+
 	@Test void validatorAcceptsNestedIntentPayloadShape() {
 		// the plan's decision JSON — validator must accept GATHER+GIVE
 		DecisionValidator.Resolver r = new DecisionValidator.Resolver() {

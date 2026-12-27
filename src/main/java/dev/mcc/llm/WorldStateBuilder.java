@@ -14,9 +14,8 @@ import net.minecraft.world.item.Item;
 /**
  * Builds the flat JSON payload sent to the LLM planner. Hand-built with
  * addProperty/add/addProperty etc — no toJson on any game object, so no
- * leakage of MC structures into the wire. Overlong payloads are truncated by
- * chopping the nearbyBlocks array (drop lowest-signal data first), never by
- * wrapping.
+ * leakage of MC structures into the wire. Overlong payloads are shrunk by
+ * dropping the lowest-signal data first (see truncate), never by cutting JSON.
  *
  * The entity->record reduction is intentionally simple; the payload schema is
  * what tests pin (WorldStateSchemaTest) so it stays honest.
@@ -24,7 +23,12 @@ import net.minecraft.world.item.Item;
 public final class WorldStateBuilder {
 	private WorldStateBuilder() {}
 
-	public static JsonObject build(CompanionEntity e, String trigger, Intent intent) {
+	/**
+	 * @param messageText what the owner said (verbatim), or null when there is no new message
+	 * @param intent      the regex-parsed reading of that message; advisory for the model
+	 * @param llmState    the brain's current connection state
+	 */
+	public static JsonObject build(CompanionEntity e, String trigger, String messageText, Intent intent, String llmState) {
 		CompanionConfig cfg = CompanionConfig.get();
 		ServerLevel level = (ServerLevel) e.level();
 
@@ -36,10 +40,8 @@ public final class WorldStateBuilder {
 		o.addProperty("maxHealth", (int) e.getMaxHealth());
 		o.addProperty("hunger", e.hunger().get());
 		o.addProperty("mode", e.mode().toString());
-		o.addProperty("llmState", "CONNECTED");
-		// 1.21.11 has no Level.isDay(); derive from day time vs config night window
-		long dayTime = level.getDayTime() % 24000;
-		boolean night = dayTime < cfg.sleep.nightStart || dayTime > cfg.sleep.nightEnd;
+		o.addProperty("llmState", llmState);
+		boolean night = dev.mcc.world.WorldTime.isNight(level);
 		o.addProperty("timeOfDay", night ? "night" : "day");
 		o.addProperty("inventoryFree", e.inventory().freeSlots());
 		o.addProperty("foodUnits", e.inventory().foodUnits());
@@ -73,17 +75,28 @@ public final class WorldStateBuilder {
 			o.add("lastGoalResult", lr);
 		});
 
+		JsonObject lm = new JsonObject();
+		if (messageText != null) {
+			lm.addProperty("text", messageText.length() > 500 ? messageText.substring(0, 500) : messageText);
+		}
 		if (intent != null) {
-			JsonObject lm = new JsonObject();
 			JsonObject inner = new JsonObject();
 			inner.addProperty("type", intent.type().toString());
 			inner.addProperty("item", intent.itemName());
 			inner.addProperty("count", intent.count());
 			lm.add("intent", inner);
-			o.add("lastMessage", lm);
-		} else {
-			o.add("lastMessage", new JsonObject());
 		}
+		o.add("lastMessage", lm);
+
+		// conversation so far, oldest first (the new message is in lastMessage, not here)
+		JsonArray history = new JsonArray();
+		for (ConversationMemory.Line line : e.memory().lines()) {
+			JsonObject h = new JsonObject();
+			h.addProperty("who", line.who() == ConversationMemory.Who.OWNER ? "owner" : "you");
+			h.addProperty("text", line.text());
+			history.add(h);
+		}
+		o.add("history", history);
 
 		truncate(o, cfg.llm.payloadMaxChars);
 		return o;
@@ -153,8 +166,12 @@ public final class WorldStateBuilder {
 		return arr;
 	}
 
-	private static void truncate(JsonObject o, int maxChars) {
-		// Payload is flat JSON strings — drop the inventory tail then lastMessage if still huge.
+	/** Shrink an over-long payload, least important first: old history, then nearby blocks, then inventory. */
+	static void truncate(JsonObject o, int maxChars) {
+		if (o.has("history")) {
+			JsonArray history = o.getAsJsonArray("history");
+			while (history.size() > 0 && o.toString().length() > maxChars) history.remove(0);
+		}
 		if (o.toString().length() <= maxChars) return;
 		o.add("nearbyBlocks", new JsonArray());
 		if (o.toString().length() <= maxChars) return;

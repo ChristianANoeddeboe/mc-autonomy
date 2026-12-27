@@ -32,6 +32,7 @@ public final class DecisionValidator {
 
 	public record Context(Resolver resolver, int maxPlanLength) {
 		public static Context of(Resolver r) { return new Context(r, 4); }
+		public static Context of(Resolver r, int maxPlanLength) { return new Context(r, maxPlanLength); }
 	}
 
 	private DecisionValidator() {}

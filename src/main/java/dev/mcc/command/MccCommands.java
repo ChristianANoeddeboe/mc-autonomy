@@ -34,7 +34,8 @@ import net.minecraft.world.phys.Vec3;
 
 /**
  * mc-companion <spawn|status|inventory|say|despawn|llm|debug>.
- * Phase 2 implements spawn/status/inventory/despawn/debug give/goto/health.
+ * llm and debug need gamemaster permission (they switch the model backend and
+ * create items); the rest act only on the caller's own companion.
  */
 public final class MccCommands {
 	private MccCommands() {}
@@ -76,15 +77,17 @@ public final class MccCommands {
 	}
 
 	private static LiteralArgumentBuilder<CommandSourceStack> llmOp() {
-		LiteralArgumentBuilder<CommandSourceStack> llm = Commands.literal("llm");
+		LiteralArgumentBuilder<CommandSourceStack> llm = Commands.literal("llm")
+			.requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS));
 		llm.then(Commands.argument("mode", StringArgumentType.string()).executes(MccCommands::llm));
 		return llm;
 	}
 
 	private static LiteralArgumentBuilder<CommandSourceStack> debugOp() {
-		LiteralArgumentBuilder<CommandSourceStack> debug = Commands.literal("debug");
+		LiteralArgumentBuilder<CommandSourceStack> debug = Commands.literal("debug")
+			.requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS));
 		debug.then(Commands.literal("give")
-			.then(Commands.argument("item", StringArgumentType.word())
+			.then(Commands.argument("item", net.minecraft.commands.arguments.IdentifierArgument.id())
 				.then(Commands.argument("count", IntegerArgumentType.integer(1, 64))
 					.executes(MccCommands::debugGive))));
 		debug.then(Commands.literal("goto")
@@ -151,7 +154,6 @@ public final class MccCommands {
 	}
 
 	private static int status(CommandContext<CommandSourceStack> ctx) {
-		ServerLevel level = level(ctx);
 		companionFor(ctx).ifPresentOrElse(c -> {
 			String llm = c.brain().state().toString();
 			String goal = c.executor().current().map(t -> t.spec().type().toString()).orElse("none");
@@ -198,10 +200,9 @@ public final class MccCommands {
 	}
 
 	private static int despawn(CommandContext<CommandSourceStack> ctx) {
-		ServerLevel level = level(ctx);
 		UUID ownerId = resolveOwnerId(ctx);
 		if (ownerId != null) {
-			CompanionManager.despawn(level, ownerId);
+			CompanionManager.despawn(ownerId);
 		}
 		ctx.getSource().sendSuccess(() -> Component.literal("[MCC] despawn"), true);
 		return 1;
@@ -210,7 +211,7 @@ public final class MccCommands {
 	private static int llm(CommandContext<CommandSourceStack> ctx) {
 		String mode = StringArgumentType.getString(ctx, "mode");
 		if (!dirSwitch(mode)) {
-			ctx.getSource().sendFailure(Component.literal("[MCC] llm mode: on|mock|off"));
+			ctx.getSource().sendFailure(Component.literal("[MCC] llm mode: on|http|pi|mock|off"));
 			return 0;
 		}
 		companionFor(ctx).ifPresent(c -> c.brain().setMode(mode));
@@ -219,13 +220,13 @@ public final class MccCommands {
 	}
 
 	private static boolean dirSwitch(String m) {
-		return m.equals("on") || m.equals("mock") || m.equals("off");
+		return m.equals("on") || m.equals("http") || m.equals("pi") || m.equals("mock") || m.equals("off");
 	}
 
 	private static int debugGive(CommandContext<CommandSourceStack> ctx) {
-		String itemId = StringArgumentType.getString(ctx, "item");
+		Identifier itemId = net.minecraft.commands.arguments.IdentifierArgument.getId(ctx, "item");
 		int count = IntegerArgumentType.getInteger(ctx, "count");
-		Optional<Item> item = BuiltInRegistries.ITEM.getOptional(Identifier.tryParse(itemId));
+		Optional<Item> item = BuiltInRegistries.ITEM.getOptional(itemId);
 		if (item.isEmpty()) {
 			ctx.getSource().sendFailure(Component.literal("[MCC] unknown item: " + itemId));
 			return 0;
@@ -305,7 +306,7 @@ public final class MccCommands {
 	private static Optional<CompanionEntity> companionFor(CommandContext<CommandSourceStack> ctx) {
 		UUID ownerId = resolveOwnerId(ctx);
 		if (ownerId == null) return Optional.empty();
-		return CompanionManager.forOwner(level(ctx), ownerId);
+		return CompanionManager.forOwner(ownerId);
 	}
 
 	private static UUID resolveOwnerId(CommandContext<CommandSourceStack> ctx) {

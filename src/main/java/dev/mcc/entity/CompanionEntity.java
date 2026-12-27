@@ -6,7 +6,6 @@ import dev.mcc.llm.CompanionBrain;
 import dev.mcc.nav.Navigator;
 import dev.mcc.owner.Owner;
 import java.util.Optional;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.EntityType;
@@ -33,6 +32,7 @@ public final class CompanionEntity extends PathfinderMob {
 	private final Navigator navigator;
 	private final GoalExecutor executor;
 	private final CompanionBrain brain;
+	private final dev.mcc.llm.ConversationMemory memory;
 
 	private Owner owner;
 	private BehaviourMode mode = BehaviourMode.FOLLOW;
@@ -47,9 +47,19 @@ public final class CompanionEntity extends PathfinderMob {
 		this.navigator = new Navigator(this);
 		this.executor = new GoalExecutor(this);
 		this.brain = new CompanionBrain(this);
+		this.memory = new dev.mcc.llm.ConversationMemory(CompanionConfig.get().llm.memoryLines);
 		if (level instanceof ServerLevel) {
 			this.registerGoals();
 		}
+		if (level instanceof ServerLevel) {
+			// A plan goal that fails is reported to the owner in words; reflexes stay silent.
+			this.executor.setListener(r -> {
+				boolean reflex = switch (r.spec().type()) { case FLEE, EAT, ATTACK -> true; default -> false; };
+				if (r.status() == dev.mcc.goal.TaskStatus.FAILED && !reflex) say("I couldn't do that: " + r.reason() + ".");
+			});
+		}
+		// Whatever is in the hand was moved out of the inventory (equipBestTool); never lose it on death.
+		this.setGuaranteedDrop(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
 	}
 
 	public static AttributeSupplier.Builder createAttributes() {
@@ -102,6 +112,101 @@ public final class CompanionEntity extends PathfinderMob {
 		// when a real player is present.
 	}
 
+	// ---- persistence --------------------------------------------------------
+
+	@Override
+	protected void addAdditionalSaveData(net.minecraft.world.level.storage.ValueOutput out) {
+		super.addAdditionalSaveData(out);
+		net.minecraft.world.level.storage.ValueOutput c = out.child("mcc");
+		net.minecraft.world.ContainerHelper.saveAllItems(c, inventory.raw().getItems());
+		c.putInt("hunger", hunger.get());
+		c.putString("mode", mode.name());
+		if (anchor != null) c.store("anchor", net.minecraft.core.BlockPos.CODEC, anchor);
+		var savedMemory = c.list("memory", com.mojang.serialization.Codec.STRING);
+		memory.encode().forEach(savedMemory::add);
+		if (owner != null) {
+			c.store("owner", net.minecraft.core.UUIDUtil.CODEC, owner.id());
+			c.putString("ownerName", owner.name());
+		}
+	}
+
+	@Override
+	protected void readAdditionalSaveData(net.minecraft.world.level.storage.ValueInput in) {
+		super.readAdditionalSaveData(in);
+		in.child("mcc").ifPresent(c -> {
+			net.minecraft.world.ContainerHelper.loadAllItems(c, inventory.raw().getItems());
+			hunger.set(c.getIntOr("hunger", hunger.get()));
+			try {
+				mode = BehaviourMode.valueOf(c.getStringOr("mode", mode.name()));
+			} catch (IllegalArgumentException ignored) {
+				// unknown mode in an old save: keep the default
+			}
+			anchor = c.read("anchor", net.minecraft.core.BlockPos.CODEC).orElse(null);
+			memory.decode(c.listOrEmpty("memory", com.mojang.serialization.Codec.STRING));
+			c.read("owner", net.minecraft.core.UUIDUtil.CODEC).ifPresent(id -> {
+				if (level() instanceof ServerLevel sl) {
+					owner = dev.mcc.CompanionManager.ownerFor(sl.getServer(), id, c.getStringOr("ownerName", ""), position());
+				}
+			});
+		});
+	}
+
+	/** Everything carried is dropped where the companion dies (not subject to the mob-loot gamerule). */
+	@Override
+	protected void dropEquipment(ServerLevel level) {
+		super.dropEquipment(level);
+		dropInventory(level);
+	}
+
+	/** Empties the inventory onto the ground at the companion's feet. */
+	public void dropInventory(ServerLevel level) {
+		for (net.minecraft.world.item.ItemStack stack : inventory.raw().removeAllItems()) {
+			if (!stack.isEmpty()) this.spawnAtLocation(level, stack);
+		}
+	}
+
+	/**
+	 * Put the best tool for this block in the main hand. The stack is MOVED
+	 * between inventory and hand (never shared), so a tool exists exactly once
+	 * and survives save/load without duplicating.
+	 */
+	public void equipBestTool(net.minecraft.world.level.block.state.BlockState state) {
+		net.minecraft.world.entity.EquipmentSlot hand = net.minecraft.world.entity.EquipmentSlot.MAINHAND;
+		net.minecraft.world.item.ItemStack held = getItemBySlot(hand);
+		int slot = inventory.bestToolSlot(state, held);
+		if (slot < 0) return; // what we hold is already the best choice
+		net.minecraft.world.item.ItemStack tool = inventory.raw().removeItemNoUpdate(slot);
+		setItemSlot(hand, tool);
+		if (!held.isEmpty()) {
+			net.minecraft.world.item.ItemStack rest = inventory.add(held);
+			if (!rest.isEmpty() && level() instanceof ServerLevel sl) this.spawnAtLocation(sl, rest);
+		}
+	}
+
+	/** Move a sword (else an axe) from the inventory into the main hand, if not already holding one. */
+	public void equipWeapon() {
+		net.minecraft.world.entity.EquipmentSlot hand = net.minecraft.world.entity.EquipmentSlot.MAINHAND;
+		net.minecraft.world.item.ItemStack held = getItemBySlot(hand);
+		if (held.is(net.minecraft.tags.ItemTags.SWORDS)) return;
+		int slot = inventory.firstSlot(st -> st.is(net.minecraft.tags.ItemTags.SWORDS));
+		if (slot < 0 && !held.is(net.minecraft.tags.ItemTags.AXES)) {
+			slot = inventory.firstSlot(st -> st.is(net.minecraft.tags.ItemTags.AXES));
+		}
+		if (slot < 0) return;
+		setItemSlot(hand, inventory.raw().removeItemNoUpdate(slot));
+		if (!held.isEmpty()) {
+			net.minecraft.world.item.ItemStack rest = inventory.add(held);
+			if (!rest.isEmpty() && level() instanceof ServerLevel sl) this.spawnAtLocation(sl, rest);
+		}
+	}
+
+	@Override
+	public void remove(RemovalReason reason) {
+		super.remove(reason);
+		// This instance is finished (death, despawn or chunk unload): release the LLM client's threads.
+		brain.shutdown();
+	}
+
 	@Override
 	public boolean hurtServer(ServerLevel level, DamageSource source, float amount) {
 		this.lastHurtTick = this.tickCount;
@@ -123,17 +228,13 @@ public final class CompanionEntity extends PathfinderMob {
 	public void setAnchor(net.minecraft.core.BlockPos p) { this.anchor = p; }
 	public long lastHurtTick() { return lastHurtTick; }
 
+	public dev.mcc.llm.ConversationMemory memory() { return memory; }
+
+	/** Speak to the owner. Everything said is remembered as part of the conversation. */
 	public void say(String text) {
+		memory.add(dev.mcc.llm.ConversationMemory.Who.COMPANION, text);
 		owner().ifPresent(o -> o.sendMessage(CompanionConfig.get().chat.name + ": " + text));
 		dev.mcc.MccMod.LOGGER.info("[MCC][say] {}", text);
 	}
 
-	public boolean hasWeapon() {
-		return !this.getMainHandItem().isEmpty()
-			&& this.getMainHandItem().has(DataComponents.WEAPON);
-	}
-
-	public int weaponAttackDamage() {
-		return (int) this.getAttributeValue(Attributes.ATTACK_DAMAGE);
-	}
 }

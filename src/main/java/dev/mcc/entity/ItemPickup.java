@@ -5,9 +5,8 @@ import net.minecraft.world.entity.item.ItemEntity;
 
 /**
  * Periodic item pickup. Scans for ItemEntities within pickupRadius, adds to the
- * inventory, discards fully-consumed entities. Ignores items the companion
- * dropped in the last 40 ticks (tracked by entity id) so it doesn't re-scoop
- * its own GiveGoals.
+ * inventory, discards fully-consumed entities. Never picks up items the
+ * companion itself threw (GiveGoal marks them), so a gift stays given.
  */
 public final class ItemPickup {
 	private ItemPickup() {}
@@ -20,7 +19,7 @@ public final class ItemPickup {
 		var radius = items.pickupRadius;
 		var list = level.getEntitiesOfClass(ItemEntity.class,
 			e.getBoundingBox().inflate(radius),
-			ie -> !ie.hasPickUpDelay() && !ie.isRemoved());
+			ie -> !ie.hasPickUpDelay() && !ie.isRemoved() && ie.getOwner() != e);
 
 		for (ItemEntity ie : list) {
 			var stack = ie.getItem();

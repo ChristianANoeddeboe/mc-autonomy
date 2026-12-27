@@ -105,24 +105,35 @@ public final class CompanionInventory {
 	}
 
 	/**
-	 * Best tool for a block state, preferring correct-tool-for-drops when the
-	 * block requires one. Returns empty if no usable tool present.
+	 * Inventory slot holding a strictly better tool for this block than `held`,
+	 * or -1 if the held stack is already the best choice. "Better" = usable for
+	 * drops when the block requires a correct tool, then faster.
 	 */
-	public Optional<ItemStack> bestToolFor(BlockState state) {
+	public int bestToolSlot(BlockState state, ItemStack held) {
 		boolean requiresCorrect = state.requiresCorrectToolForDrops();
-		Optional<ItemStack> best = Optional.empty();
-		float bestSpeed = -1;
+		boolean heldUsable = !requiresCorrect || (!held.isEmpty() && held.isCorrectToolForDrops(state));
+		float bestSpeed = heldUsable ? (held.isEmpty() ? 1f : held.getDestroySpeed(state)) : -1f;
+		int best = -1;
 		for (int i = 0; i < size(); i++) {
 			ItemStack st = container.getItem(i);
 			if (st.isEmpty()) continue;
 			if (requiresCorrect && !st.isCorrectToolForDrops(state)) continue;
 			float speed = st.getDestroySpeed(state);
 			if (speed > bestSpeed) {
-				best = Optional.of(st);
+				best = i;
 				bestSpeed = speed;
 			}
 		}
 		return best;
+	}
+
+	/** First slot whose stack matches, or -1. */
+	public int firstSlot(java.util.function.Predicate<ItemStack> match) {
+		for (int i = 0; i < size(); i++) {
+			ItemStack st = container.getItem(i);
+			if (!st.isEmpty() && match.test(st)) return i;
+		}
+		return -1;
 	}
 
 	/** Slots count for status display: "<filled>/<size>" uses freeSlots()/size(). */

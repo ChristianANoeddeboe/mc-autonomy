@@ -11,8 +11,8 @@ import dev.mcc.command.MccCommands;
 import dev.mcc.config.CompanionConfig;
 
 /**
- * Mod entrypoint (fabric.mod.json "main").
- * Phase 0: registers the (stubbed) subsystems and logs "[MCC] init".
+ * Common entrypoint (fabric.mod.json "main"): config, entity type, commands,
+ * chat routing and server hooks. The renderer is registered by MccClient.
  */
 public final class MccMod implements ModInitializer {
 	public static final Logger LOGGER = LoggerFactory.getLogger("MCC");

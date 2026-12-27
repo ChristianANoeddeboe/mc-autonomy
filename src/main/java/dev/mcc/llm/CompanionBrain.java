@@ -2,6 +2,7 @@ package dev.mcc.llm;
 
 import com.google.gson.JsonObject;
 import dev.mcc.MccMod;
+import dev.mcc.chat.ChatParser;
 import dev.mcc.chat.ChatParser.Intent;
 import dev.mcc.config.CompanionConfig;
 import dev.mcc.entity.CompanionEntity;
@@ -13,43 +14,67 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * The planner. Holds the LlmClient, builds payloads via WorldStateBuilder,
  * validates replies via DecisionValidator, applies valid plans to the executor.
  *
- * Async: LlmClient futures complete on the HttpClient executor; results are
- * pushed onto a ConcurrentLinkedQueue and only drained inside tick() on the
- * server thread — game objects are never touched off-thread.
+ * Async: LlmClient futures complete on a worker thread; their outcome is pushed
+ * onto a ConcurrentLinkedQueue and only drained inside tick() on the server
+ * thread — game objects and brain state are never touched off-thread.
  *
- * Modes: CONNECTED (real/online), DEGRADED (failing, fallback used immediately),
- * OFFLINE (probe-only + fallback), MOCK (scripted), OFF (disabled: still emits
- * fallback so the companion isn't a statue).
+ * Modes: CONNECTED (real backend: http or pi), DEGRADED (failing: fallback is
+ * used immediately, the backend is still tried), OFFLINE (probe-only +
+ * fallback), MOCK (scripted), OFF (disabled: fallback only).
  *
- * The deterministic fallback (FallbackPlanner) runs on any PLAYER_MESSAGE when
- * not CONNECTED, so the companion acts in degraded/offline without a model.
+ * A player message is held as `pending` until it can be sent (one request in
+ * flight at a time, rate-limited), so a message is never silently dropped. If
+ * the request for a message fails, the deterministic FallbackPlanner answers it.
  */
 public final class CompanionBrain {
 	public enum LlmState { CONNECTED, DEGRADED, OFFLINE, MOCK, OFF }
 
+	/** What the owner said, plus whether the fallback planner already acted on it. */
+	private record Message(String text, Intent intent, boolean fallbackApplied) {}
+
+	private enum Kind { REPLY, FAILURE, PROBE_OK }
+
+	/** Async outcome pushed from a worker thread, drained on the server thread. */
+	private record Result(Kind kind, String text, int generation) {}
+
 	private final CompanionEntity entity;
 	private final CompanionConfig.LlmGroup cfg;
+	private String mode;
 	private LlmClient client;
-	private LlmState state = LlmState.OFF;
-	private final ConcurrentLinkedQueue<ResultWrapper> results = new ConcurrentLinkedQueue<>();
+	private LlmState state;
+	private final ConcurrentLinkedQueue<Result> results = new ConcurrentLinkedQueue<>();
 	private CompletableFuture<String> inFlight;
-	private CompletableFuture<Boolean> probeInFlight;
+	private Message inFlightMessage;
+	private Message pending;
+	/** Bumped on every mode switch so replies from a replaced client are ignored. */
+	private int generation;
 	private int failures;
 	private long nextProbeTick;
-	private long lastRequestTick;
-	private Intent pendingIntent;
+	private long lastRequestTick = Long.MIN_VALUE / 2;
 
 	public CompanionBrain(CompanionEntity entity) {
 		this.entity = entity;
 		this.cfg = CompanionConfig.get().llm;
-		this.client = createClient();
+		// The client-side copy of the entity never plans.
+		this.mode = entity.level().isClientSide() ? "off" : cfg.mode;
+		this.client = clientFor(mode);
+		this.state = stateFor(mode);
 	}
 
-	LlmClient createClient() {
-		return switch (cfg.mode) {
+	private LlmClient clientFor(String mode) {
+		return switch (mode) {
 			case "mock" -> mkMock();
 			case "http" -> new HttpLlmClient(cfg);
+			case "pi" -> new PiCliLlmClient(cfg);
 			default -> new OffLlmClient();
+		};
+	}
+
+	private static LlmState stateFor(String mode) {
+		return switch (mode) {
+			case "mock" -> LlmState.MOCK;
+			case "http", "pi" -> LlmState.CONNECTED;
+			default -> LlmState.OFF;
 		};
 	}
 
@@ -73,83 +98,92 @@ public final class CompanionBrain {
 	}
 
 	public LlmState state() { return state; }
-	public void setState(LlmState s) { this.state = s; }
+	public String mode() { return mode; }
 
-	/** Switch the client mode at runtime (llm command): on/http/mock/off. */
-	public void setMode(String mode) {
-		this.client.shutdown();
-		this.client = switch (mode) {
-			case "mock" -> mkMock();
-			case "off" -> new OffLlmClient();
-			default -> new HttpLlmClient(cfg);
-		};
-		this.state = switch (mode) {
-			case "mock" -> LlmState.MOCK;
-			case "off" -> LlmState.OFF;
-			default -> LlmState.CONNECTED;
-		};
-		this.failures = 0;
-		MccMod.LOGGER.info("[MCC][llm] mode={} state={}", mode, this.state);
-	}
-	public CompletableFuture<String> inFlightFuture() { return inFlight; }
-	public Intent pendingIntent() { return pendingIntent; }
-
-	/** Entry point for an addressed player/console message. */
-	public void onPlayerMessage(dev.mcc.owner.Owner sendTo, String text) {
-		pendingIntent = dev.mcc.chat.ChatParser.parse(text);
-		MccMod.LOGGER.info("[MCC][brain] onPlayerMessage intent={} state={} tick={}",
-			pendingIntent.type(), state, entity.tickCount);
-		// In non-CONNECTED modes, apply the fallback immediately.
-		if (state != LlmState.CONNECTED && state != LlmState.MOCK) {
-			applyFallback(pendingIntent);
+	/**
+	 * Switch the client mode at runtime (llm command): on|http|pi|mock|off.
+	 * "on" means the backend configured in config.json (http if that is "off"/"mock").
+	 */
+	public void setMode(String newMode) {
+		if (newMode.equals("on")) {
+			newMode = (cfg.mode.equals("http") || cfg.mode.equals("pi")) ? cfg.mode : "http";
 		}
-		requestIfIdle();
+		this.client.shutdown();
+		this.mode = newMode;
+		this.client = clientFor(newMode);
+		this.state = stateFor(newMode);
+		this.generation++;
+		this.inFlight = null;
+		this.inFlightMessage = null;
+		this.failures = 0;
+		MccMod.LOGGER.info("[MCC][llm] mode={} state={}", newMode, this.state);
 	}
 
-	public void onGoalDone() { requestIfIdle(); }
-	public void onDangerEnded() {
-		if (entity.mode() != dev.mcc.entity.BehaviourMode.FOLLOW) return;
-		requestIfIdle();
+	/** Entry point for an addressed player/console message. Server thread. */
+	public void onPlayerMessage(dev.mcc.owner.Owner from, String text) {
+		Intent intent = ChatParser.parse(text);
+		MccMod.LOGGER.info("[MCC][brain] onPlayerMessage intent={} state={} tick={}",
+			intent.type(), state, entity.tickCount);
+		// Without a healthy backend the deterministic fallback acts right away.
+		boolean fallbackNow = state == LlmState.OFF || state == LlmState.DEGRADED || state == LlmState.OFFLINE;
+		if (fallbackNow) {
+			applyFallback(intent);
+		}
+		if (pending != null) remember(pending); // superseded before it could be sent
+		pending = new Message(text, intent, fallbackNow);
+		trySend("PLAYER_MESSAGE");
 	}
 
 	public void tick(CompanionEntity e) {
-		// 1) drain completions (server thread). A ResultWrapper carries
-		//    success-text OR a FAILURE sentinel so failures are distinguishable
-		//    from an empty queue (ConcurrentLinkedQueue rejects null).
-		ResultWrapper r;
+		// 1) drain async outcomes (server thread)
+		Result r;
 		while ((r = results.poll()) != null) {
-			if (r.failure) {
-				fail();
-			} else {
-				apply(r.text);
+			if (r.generation() != generation) continue; // from a client we've since replaced
+			switch (r.kind()) {
+				case PROBE_OK -> {
+					if (state == LlmState.OFFLINE) {
+						failures = 0;
+						state = stateFor(mode);
+						MccMod.LOGGER.info("[MCC][llm] {} (probe)", state);
+					}
+				}
+				case FAILURE -> onFailure(takeInFlightMessage());
+				case REPLY -> apply(r.text(), takeInFlightMessage());
 			}
 		}
-		// 2) periodic
-		if (state != LlmState.OFF && e.tickCount % cfg.periodicTicks == 0) {
-			requestIfIdle();
+		// 2) a held player message goes out as soon as the gate allows
+		if (pending != null) {
+			trySend("PLAYER_MESSAGE");
+		} else if (state == LlmState.OFFLINE) {
+			probe(); // cheap reachability check, self-limited to once per probeIntervalTicks
+		} else if (cfg.periodicEnabled && e.tickCount % cfg.periodicTicks == 0) {
+			trySend("PERIODIC");
 		}
 	}
 
-	/** Async result envelope pushed from the (worker) future, drained here. */
-	static final class ResultWrapper {
-		final boolean failure;
-		final String text;
-		ResultWrapper(boolean failure, String text) { this.failure = failure; this.text = text; }
+	private void remember(Message m) {
+		entity.memory().add(ConversationMemory.Who.OWNER, m.text());
 	}
 
-	/** Apply a raw LLM reply: validate and replace the executor queue. */
-	void apply(String raw) {
-		if (raw == null || raw.isEmpty()) {
-			fail();
+	private Message takeInFlightMessage() {
+		Message m = inFlightMessage;
+		inFlightMessage = null;
+		return m;
+	}
+
+	/** Apply a raw LLM reply: validate, then replace the executor queue and speak. */
+	private void apply(String raw, Message answered) {
+		DecisionValidator.Validated v = (raw == null || raw.isEmpty()) ? null
+			: DecisionValidator.validate(raw, DecisionValidator.Context.of(resolver(), cfg.maxPlanLength)).orElse(null);
+		if (v == null) {
+			MccMod.LOGGER.info("[MCC][llm] unusable reply: {}", raw == null ? "null" : abbreviate(raw, 200));
+			onFailure(answered);
 			return;
 		}
-		DecisionValidator.Validated v = DecisionValidator.validate(raw, DecisionValidator.Context.of(resolver())).orElse(null);
-		if (v == null) { fail(); return; }
-		// success resets the failure counter
 		failures = 0;
 		if (state == LlmState.DEGRADED || state == LlmState.OFFLINE) {
-			state = LlmState.CONNECTED;
-			MccMod.LOGGER.info("[MCC][llm] CONNECTED");
+			state = stateFor(mode);
+			MccMod.LOGGER.info("[MCC][llm] {}", state);
 		}
 		applyValidated(v);
 	}
@@ -163,6 +197,7 @@ public final class CompanionBrain {
 			MccMod.LOGGER.info("[MCC][decline] reason={}", v.plan().get(0).strParam("reason", ""));
 		} else if (!v.plan().isEmpty()) {
 			entity.executor().replaceQueue(v.plan());
+			MccMod.LOGGER.info("[MCC][llm] plan={}", v.plan().stream().map(s -> s.type().toString()).toList());
 		}
 		if (!v.say().isEmpty()) {
 			entity.say(v.say());
@@ -171,87 +206,92 @@ public final class CompanionBrain {
 		if (!warns.isEmpty()) MccMod.LOGGER.info("[MCC][llm] warnings={}", warns);
 	}
 
-	/** Deterministic fallback plan (degraded/offline). */
+	/** Deterministic fallback plan (LLM off/degraded/offline, or a failed request). */
 	void applyFallback(Intent intent) {
-		var have = entity.inventory().summary();
 		java.util.Map<String, Integer> haveIds = new java.util.HashMap<>();
-		java.util.Map<String, Boolean> canGather = new java.util.HashMap<>();
-		for (var en : have.entrySet()) {
+		for (var en : entity.inventory().summary().entrySet()) {
 			haveIds.put(WorldStateBuilder.itemId(en.getKey()), en.getValue());
-			canGather.put(WorldStateBuilder.itemId(en.getKey()), true);
 		}
-		List<dev.mcc.goal.GoalSpec> plan = FallbackPlanner.plan(intent, haveIds, canGather, isNight(), List.of());
+		// "Can gather" = the thing asked for is a block; GatherGoal reports honestly if none is near.
+		java.util.Map<String, Boolean> canGather = new java.util.HashMap<>();
+		if (!intent.itemName().isEmpty()) {
+			String id = FallbackPlanner.normalizeId(intent.itemName());
+			canGather.put(id, resolver().blockExists(id));
+		}
+		List<dev.mcc.goal.GoalSpec> plan = new java.util.ArrayList<>(FallbackPlanner.plan(intent, haveIds, canGather,
+			dev.mcc.world.WorldTime.isNight(entity.level()), List.of()));
+		// "come": the pure planner has no positions, so the destination is filled in here.
+		plan.replaceAll(s -> {
+			if (s.type() != dev.mcc.goal.GoalType.MOVE_TO || !s.params().isEmpty()) return s;
+			var pos = entity.owner().map(dev.mcc.owner.Owner::pos).orElse(entity.position());
+			return new dev.mcc.goal.GoalSpec(s.type(), java.util.Map.of(
+				"x", (int) Math.floor(pos.x()), "y", (int) Math.floor(pos.y()), "z", (int) Math.floor(pos.z()), "reach", 2.5), s.reason());
+		});
 		if (!plan.isEmpty()) {
 			entity.executor().replaceQueue(plan);
 			MccMod.LOGGER.info("[MCC][fallback] plan={}", plan.stream().map(s -> s.type().toString()).toList());
 		}
 	}
 
-	private boolean isNight() {
-		CompanionConfig c = CompanionConfig.get();
-		long dayTime = entity.level().getDayTime() % 24000;
-		return dayTime < c.sleep.nightStart || dayTime > c.sleep.nightEnd;
-	}
-
-	private void requestIfIdle() {
-		if (state == LlmState.OFF) return;
-		long now = entity.tickCount;
-		if (now - lastRequestTick < (cfg != null ? cfg.minIntervalTicks : 60)) {
-			MccMod.LOGGER.info("[MCC][brain] request gate: rate-lim (tick {} last {} min {})",
-				now, lastRequestTick, cfg != null ? cfg.minIntervalTicks : 60);
-			return;
-		}
-		lastRequestTick = now;
-
-		if (state == LlmState.OFFLINE) {
-			probe();
+	/**
+	 * Send a request if the gate allows: one in flight at a time, at most one per
+	 * minIntervalTicks. A pending player message stays pending until it is sent.
+	 */
+	private void trySend(String trigger) {
+		if (state == LlmState.OFF || state == LlmState.OFFLINE) {
+			// nothing will be sent; the fallback planner already handled the message
+			if (pending != null) remember(pending);
+			pending = null;
+			if (state == LlmState.OFFLINE) probe();
 			return;
 		}
 		if (inFlight != null && !inFlight.isDone()) return;
+		if (inFlightMessage != null) return; // reply queued but not drained yet
+		long now = entity.tickCount;
+		if (now - lastRequestTick < cfg.minIntervalTicks) return;
+		lastRequestTick = now;
 
-		JsonObject payload = WorldStateBuilder.build(entity, "PLAYER_MESSAGE", pendingIntent);
-		MccMod.LOGGER.info("[MCC][brain] sending payload {} bytes", payload.toString().length());
+		Message msg = pending;
+		pending = null;
+		inFlightMessage = msg;
+		String effectiveTrigger = msg != null ? "PLAYER_MESSAGE" : trigger;
+		JsonObject payload = WorldStateBuilder.build(entity, effectiveTrigger,
+			msg != null ? msg.text() : null, msg != null ? msg.intent() : null, state.toString());
+		if (msg != null) remember(msg); // after building: the payload carries it as lastMessage, not history
+		MccMod.LOGGER.info("[MCC][llm] request trigger={} payload={} bytes", effectiveTrigger, payload.toString().length());
+
+		int gen = generation;
 		inFlight = client.complete(systemPrompt(), "PAYLOAD " + payload);
-		inFlight.handle((raw, err) -> {
-			if (err == null && raw != null) {
-				results.add(new ResultWrapper(false, raw));
-			} else {
-				// async failure/timeout -> count it (results drained on server thread)
-				results.add(new ResultWrapper(true, null));
-			}
-			return raw;
-		});
-		MccMod.LOGGER.info("[MCC][llm] request trigger=PLAYER_MESSAGE");
+		inFlight.whenComplete((raw, err) -> results.add(
+			(err == null && raw != null) ? new Result(Kind.REPLY, raw, gen) : new Result(Kind.FAILURE, null, gen)));
 	}
 
 	private void probe() {
 		if (state != LlmState.OFFLINE) return;
 		if (entity.tickCount < nextProbeTick) return;
-		nextProbeTick = entity.tickCount + (cfg != null ? cfg.probeIntervalTicks : 200);
-		probeInFlight = client.probe();
-		probeInFlight.thenAccept(ok -> {
-			if (ok != null && ok) {
-				failures = 0;
-				state = LlmState.CONNECTED;
-				MccMod.LOGGER.info("[MCC][llm] CONNECTED (probe)");
-			}
+		nextProbeTick = entity.tickCount + cfg.probeIntervalTicks;
+		int gen = generation;
+		client.probe().thenAccept(ok -> {
+			if (ok != null && ok) results.add(new Result(Kind.PROBE_OK, null, gen));
 		});
 	}
 
-	private void fail() {
+	/** Count a failed request, step the state down, and let the fallback answer the message. */
+	private void onFailure(Message answered) {
 		failures++;
-		if (state == LlmState.CONNECTED || state == LlmState.MOCK) {
-			if (cfg != null && failures >= cfg.degradedAfterFailures) {
+		if (state == LlmState.CONNECTED || state == LlmState.MOCK || state == LlmState.DEGRADED) {
+			if (state != LlmState.DEGRADED && failures >= cfg.degradedAfterFailures) {
 				state = LlmState.DEGRADED;
 				MccMod.LOGGER.info("[MCC][llm] DEGRADED ({} failures)", failures);
 			}
-			if (cfg != null && failures >= cfg.offlineAfterFailures) {
+			if (failures >= cfg.offlineAfterFailures) {
 				state = LlmState.OFFLINE;
 				MccMod.LOGGER.info("[MCC][llm] OFFLINE");
 			}
-		} else if (state == LlmState.DEGRADED && cfg != null && failures >= cfg.offlineAfterFailures) {
-			state = LlmState.OFFLINE;
-			MccMod.LOGGER.info("[MCC][llm] OFFLINE");
+		}
+		if (answered != null && !answered.fallbackApplied()) {
+			MccMod.LOGGER.info("[MCC][llm] request failed; falling back for '{}'", abbreviate(answered.text(), 80));
+			applyFallback(answered.intent());
 		}
 	}
 
@@ -270,10 +310,31 @@ public final class CompanionBrain {
 	}
 
 	private String systemPrompt() {
-		return "You are " + dev.mcc.config.CompanionConfig.get().chat.name
-			+ ", a loyal companion. Return ONLY JSON {\"say\":\"...\",\"plan\":[{\"type\":\"ONE_OF\",\"params\":{...}}]}."
-			+ " Goals: MOVE_TO(x,y,z) GATHER(block,count) GIVE(item,count[,target]) CRAFT(item,count)"
-			+ " FOLLOW STAY GUARD SHELTER WAIT(ticks) DECLINE(reason). Be self-preserving; decline at night when hurt.";
+		return systemPrompt(CompanionConfig.get().chat.name, cfg.maxPlanLength);
+	}
+
+	/** The fixed instruction block. Pure, so tests can pin what the model is told. */
+	static String systemPrompt(String name, int maxPlanLength) {
+		return "You are " + name + ", a companion character in Minecraft who travels with and helps your owner.\n"
+			+ "Each request is `PAYLOAD <json>` describing your situation: pos, health, hunger, timeOfDay, inventory,"
+			+ " nearbyBlocks (block id, count, nearest x,y,z), nearbyEntities, owner, currentGoal, queue, lastGoalResult,"
+			+ " lastMessage.text - what your owner just said to you (absent on a periodic check-in) -"
+			+ " and history, your recent conversation, oldest first (who is \"owner\" or \"you\").\n"
+			+ "Reply with ONLY one JSON object, no prose and no code fences:\n"
+			+ "{\"say\":\"<short in-character reply, one or two sentences>\",\"plan\":[{\"type\":\"<GOAL>\",\"params\":{...}}]}\n"
+			+ "Goals (at most " + maxPlanLength + ", run in order):"
+			+ " MOVE_TO{x,y,z}; GATHER{block,count} breaks that many of a block; GIVE{item,count,target} hands items over,"
+			+ " target is \"player\" (default) or \"chest\"; CRAFT{item,count}; FOLLOW; STAY; GUARD; SHELTER;"
+			+ " WAIT{ticks}; DECLINE{reason} refuses and must be the only goal.\n"
+			+ "Rules: use full ids such as minecraft:oak_log."
+			+ " If your owner is only chatting or asking a question, answer in \"say\" and return an empty plan -"
+			+ " what you are currently doing then continues. A non-empty plan replaces whatever you were doing."
+			+ " Only GATHER blocks that appear in nearbyBlocks. If you cannot do what is asked, say so honestly and DECLINE."
+			+ " Look after yourself: decline risky errands when badly hurt, or at night with hostiles near.";
+	}
+
+	private static String abbreviate(String s, int max) {
+		return s.length() <= max ? s : s.substring(0, max) + "…";
 	}
 
 	public void shutdown() { client.shutdown(); }

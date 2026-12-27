@@ -28,11 +28,10 @@ public final class ShelterGoal implements GoalTask {
 	@Override public TaskStatus tick(CompanionEntity e) {
 		Level level = e.level();
 		CompanionConfig.SleepGroup s = CompanionConfig.get().sleep;
-		// 1.21.11 has no Level.isNight(); derive from day time against config.
-		long dayTime = level.getDayTime() % 24000;
-		boolean night = dayTime < s.nightStart || dayTime > s.nightEnd;
+		boolean night = dev.mcc.world.WorldTime.isNight(level);
 
 		if (!night) {
+			if (e.isSleeping()) e.stopSleeping();
 			dev.mcc.MccMod.LOGGER.info("[MCC][shelter] day reached — DONE");
 			return TaskStatus.DONE;
 		}
@@ -70,7 +69,10 @@ public final class ShelterGoal implements GoalTask {
 		return Optional.empty();
 	}
 
-	@Override public void stop(CompanionEntity e) { e.navigator().stop(); }
+	@Override public void stop(CompanionEntity e) {
+		e.navigator().stop();
+		if (e.isSleeping()) e.stopSleeping(); // never leave the companion lying in bed with a new job
+	}
 	@Override public String progress() { return "SHELTER bed=" + bed; }
 	@Override public GoalSpec spec() { return spec; }
 

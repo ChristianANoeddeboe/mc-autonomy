@@ -109,6 +109,70 @@ class GoalExecutorTest {
 			"normal completion reached the listener");
 	}
 
+	@Test void failedGoalDropsTheRestOfThePlan() {
+		TestExecutor ex = new TestExecutor();
+		GoalSpec gather = GoalSpec.of(GoalType.GATHER);
+		GoalSpec give = GoalSpec.of(GoalType.GIVE);
+		FakeTask giveTask = new FakeTask(give, 1, TaskStatus.DONE);
+		ex.addReplacement(gather, new FakeTask(gather, 1, TaskStatus.FAILED));
+		ex.addReplacement(give, giveTask);
+		ex.push(gather);
+		ex.push(give);
+
+		for (int i = 0; i < 5; i++) ex.tick();
+		assertEquals(0, giveTask.ticks, "GIVE must not run after GATHER failed");
+		assertTrue(ex.queue().isEmpty());
+		assertEquals(TaskStatus.FAILED, ex.lastResult().orElseThrow().status());
+	}
+
+	@Test void interruptedGoalResumesBeforeQueuedGoals() {
+		TestExecutor ex = new TestExecutor();
+		List<GoalResult> results = new ArrayList<>();
+		ex.setListener(results::add);
+		GoalSpec gather = GoalSpec.of(GoalType.GATHER);
+		GoalSpec give = GoalSpec.of(GoalType.GIVE);
+		ex.addReplacement(gather, new FakeTask(gather, 3, TaskStatus.DONE));
+		ex.addReplacement(give, new FakeTask(give, 1, TaskStatus.DONE));
+		ex.push(gather);
+		ex.push(give);
+		ex.tick(); // gather running
+
+		GoalSpec flee = GoalSpec.of(GoalType.FLEE);
+		ex.preempt(new FakeTask(flee, 1, TaskStatus.DONE));
+		for (int i = 0; i < 10; i++) ex.tick();
+
+		assertEquals(List.of(GoalType.FLEE, GoalType.GATHER, GoalType.GIVE),
+			results.stream().map(r -> r.spec().type()).toList());
+	}
+
+	@Test void failedReflexDoesNotAbortThePlan() {
+		TestExecutor ex = new TestExecutor();
+		GoalSpec give = GoalSpec.of(GoalType.GIVE);
+		FakeTask giveTask = new FakeTask(give, 1, TaskStatus.DONE);
+		ex.addReplacement(give, giveTask);
+		ex.push(give);
+
+		ex.preempt(new FakeTask(GoalSpec.of(GoalType.FLEE), 1, TaskStatus.FAILED));
+		for (int i = 0; i < 5; i++) ex.tick();
+		assertEquals(1, giveTask.ticks, "queued goal still runs after a failed reflex");
+	}
+
+	@Test void reflexPreemptingReflexKeepsTheOriginalGoal() {
+		TestExecutor ex = new TestExecutor();
+		GoalSpec gather = GoalSpec.of(GoalType.GATHER);
+		FakeTask gatherTask = new FakeTask(gather, 2, TaskStatus.DONE);
+		ex.addReplacement(gather, gatherTask);
+		ex.push(gather);
+		ex.tick();
+
+		ex.preempt(new FakeTask(GoalSpec.of(GoalType.FLEE), 5, TaskStatus.DONE));
+		ex.tick();
+		ex.preempt(new FakeTask(GoalSpec.of(GoalType.EAT), 1, TaskStatus.DONE));
+		for (int i = 0; i < 5; i++) ex.tick();
+		assertEquals(2, gatherTask.ticks, "the plan goal resumed and finished");
+		assertTrue(!ex.busy());
+	}
+
 	@Test void clearStopsCurrentAndDropsQueue() {
 		TestExecutor ex = new TestExecutor();
 		ex.push(GoalSpec.of(GoalType.WAIT));

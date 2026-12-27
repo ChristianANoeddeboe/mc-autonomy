@@ -17,7 +17,8 @@ public final class SurvivalReflex {
 		long lastHurtAge,
 		// combat
 		double fightHealthAbove, boolean inGuardMode,
-		double threatRadius, double fleeRadius, double fleeHealthBelow) {
+		double threatRadius, double fleeRadius, double fleeHealthBelow,
+		long attackerMemoryTicks) {
 
 		public static Builder builder() { return new Builder(); }
 
@@ -29,6 +30,7 @@ public final class SurvivalReflex {
 			long lastHurtAge = Long.MAX_VALUE;
 			double fightHealthAbove = 14, threatRadius = 12, fleeRadius = 8, fleeHealthBelow = 10;
 			boolean inGuardMode;
+			long attackerMemoryTicks = 200;
 
 			public Builder health(double v) { this.health = v; return this; }
 			public Builder maxHealth(double v) { this.maxHealth = v; return this; }
@@ -45,16 +47,18 @@ public final class SurvivalReflex {
 			public Builder threatRadius(double v) { this.threatRadius = v; return this; }
 			public Builder fleeRadius(double v) { this.fleeRadius = v; return this; }
 			public Builder fleeHealthBelow(double v) { this.fleeHealthBelow = v; return this; }
+			public Builder attackerMemoryTicks(long v) { this.attackerMemoryTicks = v; return this; }
 			public Snapshot build() { return new Snapshot(health, maxHealth, hunger, hasFood, nearestHostileDist,
-				hostileCount, isNight, onFire, inWater, lastHurtAge, fightHealthAbove, inGuardMode, threatRadius, fleeRadius, fleeHealthBelow); }
+				hostileCount, isNight, onFire, inWater, lastHurtAge, fightHealthAbove, inGuardMode, threatRadius, fleeRadius, fleeHealthBelow,
+				attackerMemoryTicks); }
 		}
 	}
 
 	private SurvivalReflex() {}
 
 	/**
-	 * Reflex priority: FLEE (danger) > EXTINGUISH (fire) > EAT (hungry+food) >
-	 * FIGHT (defensive, guard mode) > none.
+	 * Reflex priority: EXTINGUISH (fire) > FLEE (low health or outnumbered) >
+	 * FIGHT (on guard, or provoked) > EAT (hungry + food) > none.
 	 */
 	public static java.util.Optional<ReflexAction> evaluate(Snapshot s) {
 		// fire is always an emergency
@@ -67,8 +71,9 @@ public final class SurvivalReflex {
 			return java.util.Optional.of(ReflexAction.FLEE);
 		}
 
-		// FIGHT defensively: in guard mode and a hostile is inside threat radius
-		if (s.inGuardMode() && s.nearestHostileDist() <= s.threatRadius() && s.health() >= s.fightHealthAbove()) {
+		// FIGHT: on guard duty, or hit back when recently hurt — if healthy enough and a hostile is in range
+		boolean provoked = s.lastHurtAge() >= 0 && s.lastHurtAge() <= s.attackerMemoryTicks();
+		if ((s.inGuardMode() || provoked) && s.nearestHostileDist() <= s.threatRadius() && s.health() >= s.fightHealthAbove()) {
 			return java.util.Optional.of(ReflexAction.FIGHT);
 		}
 

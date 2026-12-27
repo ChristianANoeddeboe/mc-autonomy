@@ -242,11 +242,17 @@ public final class CompanionConfig {
 	}
 
 	public static class LlmGroup {
-		public String mode = "http"; // http | mock | off
+		public String mode = "http"; // http | pi | mock | off
 		public String baseUrl = "http://127.0.0.1:11434";
 		public String model = "llama3.1";
 		public String apiKey = "";
 		public int timeoutMs = 8000;
+		/**
+		 * Unprompted re-planning every periodicTicks. Off by default: it replaces
+		 * the running plan and re-sends the last player request each period, and
+		 * with a metered backend (pi) it is a model call every period, forever.
+		 */
+		public boolean periodicEnabled = false;
 		public int periodicTicks = 400;
 		public int minIntervalTicks = 60;
 		public int maxPlanLength = 4;
@@ -260,12 +266,21 @@ public final class CompanionConfig {
 		public int payloadBlockRadius = 12;
 		public int payloadEntityRadius = 16;
 		public int payloadMaxChars = 3000;
+		/** Lines of owner/companion conversation sent with each request (0 = none). */
+		public int memoryLines = 12;
 		public String mockScript = "mock_script.json";
+		// mode "pi": shell out to the pi CLI (uses pi's own login/model).
+		public String piCommand = "pi";
+		public String piModel = ""; // empty = pi's default model
+		public int piTimeoutMs = 30000;
 
 		public void clamp() {
-			if (mode == null || !(mode.equals("http") || mode.equals("mock") || mode.equals("off"))) {
+			if (mode == null || !(mode.equals("http") || mode.equals("pi") || mode.equals("mock") || mode.equals("off"))) {
 				mode = "http";
 			}
+			if (piCommand == null || piCommand.isBlank()) piCommand = "pi";
+			if (piModel == null) piModel = "";
+			piTimeoutMs = Math.max(1000, Math.min(300000, piTimeoutMs));
 			timeoutMs = Math.max(250, Math.min(60000, timeoutMs));
 			periodicTicks = Math.max(20, periodicTicks);
 			minIntervalTicks = Math.max(1, Math.min(periodicTicks, minIntervalTicks));
@@ -278,6 +293,7 @@ public final class CompanionConfig {
 			payloadBlockRadius = Math.max(1, Math.min(64, payloadBlockRadius));
 			payloadEntityRadius = Math.max(1, Math.min(64, payloadEntityRadius));
 			payloadMaxChars = Math.max(500, payloadMaxChars);
+			memoryLines = Math.max(0, Math.min(40, memoryLines));
 		}
 	}
 

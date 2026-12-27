@@ -2,31 +2,28 @@ package dev.mcc;
 
 import dev.mcc.entity.CompanionEntity;
 import dev.mcc.entity.CompanionTicker;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
-import net.minecraft.server.MinecraftServer;
 
 /**
- * Server lifecycle + per-tick hooks.
+ * Server-side wiring: keeps the CompanionManager index in step with entities
+ * entering/leaving the world, and drives the per-tick companion logic.
  *
- * Headless-critical: a vanilla MC server stops ticking entities when it decides
- * the world is "empty" (no players within simulation distance — the
- * `emptyTime < 300` + `inEntityTickingRange` gates in ServerLevel.tick). That
- * gating would stall the companion's deterministic logic during headless
- * verification. So we drive CompanionTicker ourselves from ServerTickEvents,
- * which fires unconditionally every server tick. The entity.tick() path remains
- * for when a real player IS present (client-facing rendering hooks still need
- * it), but the deterministic brain/goals/hunger run from here.
+ * The tick runs from END_SERVER_TICK rather than Entity.tick() because that
+ * hook fires even on a headless server with no players online.
  */
 public final class ServerHooks {
 	private ServerHooks() {}
 
 	public static void register() {
-		ServerTickEvents.END_SERVER_TICK.register(mcServer -> {
-			CompanionManager.forEachCompanion(mcServer, CompanionTicker::tick);
+		ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
+			if (entity instanceof CompanionEntity c) CompanionManager.onLoad(c);
 		});
+		ServerEntityEvents.ENTITY_UNLOAD.register((entity, level) -> {
+			if (entity instanceof CompanionEntity c) CompanionManager.onUnload(c);
+		});
+		ServerLifecycleEvents.SERVER_STOPPED.register(server -> CompanionManager.clear());
+		ServerTickEvents.END_SERVER_TICK.register(server -> CompanionManager.forEachCompanion(CompanionTicker::tick));
 	}
-
-	// NOTE: LlmLifecycle (launchCommand) + ServerLifecycleEvents.SERVER_STARTED
-	// for persistence load land in later phases.
 }

@@ -38,6 +38,7 @@ public final class HttpLlmClient implements LlmClient {
 		java.net.http.HttpRequest.Builder builder = java.net.http.HttpRequest
 			.newBuilder(URI.create(stripSlash(cfg.baseUrl) + "/v1/chat/completions"))
 			.header("Content-Type", "application/json")
+			.timeout(Duration.ofMillis(cfg.timeoutMs)) // whole request, so a hung server can't stall the brain
 			.POST(java.net.http.HttpRequest.BodyPublishers.ofString(body.toString()));
 		if (cfg.apiKey != null && !cfg.apiKey.isEmpty()) {
 			builder.header("Authorization", "Bearer " + cfg.apiKey);
@@ -54,6 +55,7 @@ public final class HttpLlmClient implements LlmClient {
 	@Override public CompletableFuture<Boolean> probe() {
 		java.net.http.HttpRequest.Builder builder = java.net.http.HttpRequest
 			.newBuilder(URI.create(stripSlash(cfg.baseUrl) + "/v1/models"))
+			.timeout(Duration.ofMillis(cfg.timeoutMs))
 			.GET();
 		return client.sendAsync(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofString())
 			.thenApply(r -> r.statusCode() >= 200 && r.statusCode() < 300);

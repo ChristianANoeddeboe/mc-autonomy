@@ -12,4 +12,7 @@ public interface GoalTask {
 	void stop(CompanionEntity e);
 	String progress();
 	GoalSpec spec();
+
+	/** Why the task FAILED, in words the companion can say to its owner. */
+	default String failure() { return progress(); }
 }

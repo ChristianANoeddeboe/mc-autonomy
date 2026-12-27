@@ -2,16 +2,19 @@ package dev.mcc.entity;
 
 import dev.mcc.config.CompanionConfig;
 import dev.mcc.entity.HungerTracker.TickResult;
+import dev.mcc.nav.Navigator;
+import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * Runs every server tick (from CompanionEntity.tick). Order:
- * 1) hunger (apply starvation/heal/eat), 2) executor goals, 3) ongoing mode
- * behaviour, 4) brain drain. ItemPickup and SurvivalReflex land in later phases.
+ * Per-tick companion logic, run from the server tick hook. Order:
+ * item pickup, hunger, survival reflex (may preempt the current goal),
+ * navigation, goal executor, idle mode behaviour (follow/stay/guard), brain.
  */
 public final class CompanionTicker {
 	private CompanionTicker() {}
@@ -22,10 +25,8 @@ public final class CompanionTicker {
 
 		ServerLevel level = (ServerLevel) e.level();
 
-		// 1) item pickup
 		ItemPickup.tick(e);
 
-		// 2) hunger
 		boolean hasFood = e.inventory().bestFood().isPresent();
 		TickResult h = e.hunger().tick(e.tickCount, hasFood);
 		switch (h) {
@@ -35,16 +36,13 @@ public final class CompanionTicker {
 			default -> {}
 		}
 
-		// 2) survival reflex (may preempt the current goal)
 		dev.mcc.survival.SurvivalReflexApplier.tick(e);
 
-		// 3) executor
+		e.navigator().tick();
 		e.executor().tick();
 
-		// 3) ongoing mode behaviour (FOLLOW/STAY/GUARD drift when no goal running)
-		modeBehaviour(e);
+		if (!modeBehaviour(e)) return; // moved to another dimension: this instance is gone
 
-		// 4) brain
 		e.brain().tick(e);
 	}
 
@@ -59,29 +57,47 @@ public final class CompanionTicker {
 		});
 	}
 
-	private static void modeBehaviour(CompanionEntity e) {
-		// Only drift when no explicit goal is running.
-		if (e.executor().current().isPresent() || !e.executor().queue().isEmpty()) return;
+	/**
+	 * What the companion does when it has no goal: keep up with the owner
+	 * (FOLLOW) or hold its anchor (STAY/GUARD). Returns false if the entity was
+	 * replaced by a cross-dimension teleport.
+	 */
+	private static boolean modeBehaviour(CompanionEntity e) {
+		if (e.executor().busy()) return true;
 		CompanionConfig.NavGroup n = CompanionConfig.get().nav;
 		BehaviourMode mode = e.mode();
 
 		if (mode == BehaviourMode.FOLLOW) {
-			e.owner().flatMap(o -> o.player()).ifPresent(p -> {
-				double d = e.position().distanceTo(p.position());
-				if (d > n.followMaxDist) {
-					e.navigator().follow(p);
-				} else if (d < n.followMinDist) {
-					e.navigator().stop();
-				}
-			});
-		} else if ((mode == BehaviourMode.STAY || mode == BehaviourMode.GUARD) && e.anchor().isPresent()) {
+			ServerPlayer p = e.owner().flatMap(o -> o.player()).orElse(null);
+			if (p == null || !p.isAlive() || p.isSpectator()) return true;
+			boolean sameLevel = p.level() == e.level();
+			double d = sameLevel ? e.position().distanceTo(p.position()) : Double.MAX_VALUE;
+			if (d > n.leashDist) {
+				return leashTo(e, p);
+			}
+			if (d > n.followMaxDist) {
+				e.navigator().follow(p, n.followMinDist);
+			}
+		} else if (e.anchor().isPresent()) {
 			BlockPos anchor = e.anchor().get();
 			double d = e.position().distanceTo(new Vec3(anchor.getX() + 0.5, anchor.getY(), anchor.getZ() + 0.5));
 			if (d > 2.0) {
 				e.navigator().goTo(anchor, 1.0);
-			} else {
-				e.navigator().stop();
 			}
 		}
+		return true;
+	}
+
+	/** Too far behind (or in another dimension): rejoin the owner like a tamed wolf does. */
+	private static boolean leashTo(CompanionEntity e, ServerPlayer p) {
+		if (!p.onGround() && !p.isInWater()) return true; // wait until the owner is standing somewhere
+		ServerLevel dest = p.level();
+		BlockPos spot = Navigator.safeSpotNear(p, p.blockPosition());
+		if (spot == null) return true;
+		e.navigator().stop();
+		boolean crossDimension = dest != e.level();
+		e.teleportTo(dest, spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, Set.of(), e.getYRot(), e.getXRot(), false);
+		dev.mcc.MccMod.LOGGER.info("[MCC][nav] leash teleport to owner at {}{}", spot, crossDimension ? " (changed dimension)" : "");
+		return !crossDimension;
 	}
 }

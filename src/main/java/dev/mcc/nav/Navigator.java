@@ -5,24 +5,35 @@ import dev.mcc.entity.CompanionEntity;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * Wraps the entity's PathNavigation with a deterministic state machine:
- * MOVING / ARRIVED / STUCK / NO_PATH. Fallback teleport when navigation is
- * impossible, per config. The GoalExecutor drives this; the FSM/LLM never touch
- * PathNavigation directly.
+ * The one place that drives the entity's PathNavigation.
+ *
+ * Callers set a destination with goTo()/follow() — both are idempotent, so a
+ * goal may call them every tick — and read status(). tick() is called exactly
+ * once per server tick (CompanionTicker) and advances the state machine:
+ * arrival, no-progress detection with re-pathing, and a last-resort teleport
+ * to a safe standing spot near the destination.
  */
 public final class Navigator {
-	public enum NavStatus { MOVING, ARRIVED, STUCK, NO_PATH }
+	public enum NavStatus { IDLE, MOVING, ARRIVED, NO_PATH }
+
+	/** Speed modifier for PathNavigation: a multiplier on the MOVEMENT_SPEED attribute, not a speed. */
+	private static final double SPEED_MODIFIER = 1.0;
+	/** How often a moving target is re-pathed, and a finished-but-not-arrived path retried. */
+	private static final int FOLLOW_REPATH_TICKS = 10;
 
 	private final CompanionEntity entity;
 	private final PathNavigation nav;
 	private final CompanionConfig.NavGroup cfg;
 
+	private NavStatus status = NavStatus.IDLE;
 	private BlockPos target;
+	private Entity followTarget;
 	private double reachDist;
-	private int stuckTicks;
+	private boolean teleportAllowed;
 	private int repaths;
 	private int ageTicks;
 	private BlockPos lastPos;
@@ -34,46 +45,65 @@ public final class Navigator {
 		this.cfg = CompanionConfig.get().nav;
 	}
 
+	public NavStatus status() { return status; }
+
 	public void goTo(BlockPos target, double reachDist) {
-		this.target = target;
+		goTo(target, reachDist, cfg.allowTeleport);
+	}
+
+	/** Walk to a block position. No-op if already heading there. */
+	public void goTo(BlockPos target, double reachDist, boolean allowTeleport) {
+		if (status == NavStatus.MOVING && followTarget == null && target.equals(this.target)) return;
+		begin(reachDist, allowTeleport);
+		this.target = target.immutable();
+		this.followTarget = null;
+		nav.moveTo(target.getX() + 0.5, target.getY(), target.getZ() + 0.5, SPEED_MODIFIER);
+	}
+
+	/** Walk to a (possibly moving) entity. No-op if already following it. */
+	public void follow(Entity target, double reachDist) {
+		if (status == NavStatus.MOVING && followTarget == target) return;
+		begin(reachDist, cfg.allowTeleport);
+		this.target = null;
+		this.followTarget = target;
+		nav.moveTo(target, SPEED_MODIFIER);
+	}
+
+	private void begin(double reachDist, boolean allowTeleport) {
 		this.reachDist = reachDist;
-		this.stuckTicks = 0;
+		this.teleportAllowed = allowTeleport;
 		this.repaths = 0;
 		this.ageTicks = 0;
 		this.noProgressTicks = 0;
 		this.lastPos = entity.blockPosition();
-		nav.moveTo(target.getX() + 0.5, target.getY(), target.getZ() + 0.5, speed());
-	}
-
-	public void follow(Entity target) {
-		this.target = target.blockPosition();
-		this.reachDist = cfg.followMinDist;
-		this.ageTicks = 0;
-		this.stuckTicks = 0;
-		nav.moveTo(target, speed());
+		this.status = NavStatus.MOVING;
 	}
 
 	public void stop() {
 		nav.stop();
+		target = null;
+		followTarget = null;
+		status = NavStatus.IDLE;
 	}
 
+	/** Advance one server tick. Called once per tick by CompanionTicker. */
 	public NavStatus tick() {
+		if (status != NavStatus.MOVING) return status;
+		if (followTarget != null && (followTarget.isRemoved() || followTarget.level() != entity.level())) {
+			return finish(NavStatus.NO_PATH);
+		}
+
+		Vec3 goal = goal();
+		if (entity.position().distanceTo(goal) <= reachDist) {
+			return finish(NavStatus.ARRIVED);
+		}
+
 		ageTicks++;
-		if (target == null) return NavStatus.ARRIVED;
-
-		// reached? compute squared distance manually (BlockPos has no distSqr in Mojang)
-		BlockPos here = entity.blockPosition();
-		if (distSqr(here, target) <= reachDist * reachDist) {
-			nav.stop();
-			return NavStatus.ARRIVED;
-		}
-
-		// timeout
 		if (ageTicks > cfg.goalTimeoutTicks) {
-			return teleportFallback();
+			return teleportFallback(goal);
 		}
 
-		// stuck / no progress
+		BlockPos here = entity.blockPosition();
 		if (here.equals(lastPos)) {
 			noProgressTicks++;
 		} else {
@@ -81,47 +111,68 @@ public final class Navigator {
 			lastPos = here;
 		}
 		if (noProgressTicks >= cfg.stuckTicks) {
-			nav.stop();
-			stuckTicks++;
-			if (stuckTicks > cfg.maxRepaths) {
-				return teleportFallback();
-			}
-			// jittered repath
-			BlockPos jittered = target.offset(rnd(1), 0, rnd(1));
-			nav.moveTo(jittered.getX() + 0.5, jittered.getY(), jittered.getZ() + 0.5, speed());
 			noProgressTicks = 0;
-			return NavStatus.STUCK;
+			if (++repaths > cfg.maxRepaths) {
+				return teleportFallback(goal);
+			}
+			repath(true);
+		} else if (ageTicks % FOLLOW_REPATH_TICKS == 0 && (followTarget != null || nav.isDone())) {
+			repath(false);
 		}
-
-		return nav.isDone() ? NavStatus.MOVING : NavStatus.MOVING;
+		return status;
 	}
 
-	private double speed() { return CompanionConfig.get().entity.moveSpeed; }
-
-	private int rnd(int bound) {
-		return entity.getRandom().nextInt(2 * bound + 1) - bound;
+	private void repath(boolean jitter) {
+		if (followTarget != null) {
+			nav.moveTo(followTarget, SPEED_MODIFIER);
+		} else {
+			int dx = jitter ? entity.getRandom().nextInt(3) - 1 : 0;
+			int dz = jitter ? entity.getRandom().nextInt(3) - 1 : 0;
+			nav.moveTo(target.getX() + dx + 0.5, target.getY(), target.getZ() + dz + 0.5, SPEED_MODIFIER);
+		}
 	}
 
-	private static long distSqr(BlockPos a, BlockPos b) {
-		long dx = a.getX() - b.getX();
-		long dy = a.getY() - b.getY();
-		long dz = a.getZ() - b.getZ();
-		return dx * dx + dy * dy + dz * dz;
+	private Vec3 goal() {
+		return followTarget != null ? followTarget.position()
+			: new Vec3(target.getX() + 0.5, target.getY(), target.getZ() + 0.5);
 	}
 
-	private NavStatus teleportFallback() {
+	private NavStatus finish(NavStatus result) {
 		nav.stop();
-		if (cfg.allowTeleport && this.pos().distanceTo(center(target)) <= cfg.teleportMaxDist) {
-			entity.teleportTo(target.getX() + 0.5, target.getY(), target.getZ() + 0.5);
-			dev.mcc.MccMod.LOGGER.info("[MCC][nav] teleport-fallback to {}", target);
-			return NavStatus.ARRIVED;
+		status = result;
+		return status;
+	}
+
+	private NavStatus teleportFallback(Vec3 goal) {
+		if (teleportAllowed && entity.position().distanceTo(goal) <= cfg.teleportMaxDist) {
+			BlockPos spot = safeSpotNear(entity, BlockPos.containing(goal));
+			if (spot != null) {
+				entity.teleportTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5);
+				dev.mcc.MccMod.LOGGER.info("[MCC][nav] teleport-fallback to {}", spot);
+				return finish(NavStatus.ARRIVED);
+			}
 		}
-		return NavStatus.NO_PATH;
+		return finish(NavStatus.NO_PATH);
 	}
 
-	private Vec3 center(BlockPos p) {
-		return new Vec3(p.getX() + 0.5, p.getY(), p.getZ() + 0.5);
+	/**
+	 * Nearest position around `center` where the entity can stand: something to
+	 * stand on below and no collision for its body. Null if there is none close by.
+	 */
+	public static BlockPos safeSpotNear(Entity entity, BlockPos center) {
+		Level level = entity.level();
+		BlockPos best = null;
+		double bestDist = Double.MAX_VALUE;
+		for (BlockPos p : BlockPos.betweenClosed(center.offset(-2, -2, -2), center.offset(2, 2, 2))) {
+			if (level.getBlockState(p.below()).getCollisionShape(level, p.below()).isEmpty()) continue;
+			Vec3 feet = new Vec3(p.getX() + 0.5, p.getY(), p.getZ() + 0.5);
+			if (!level.noCollision(entity, entity.getBoundingBox().move(feet.subtract(entity.position())))) continue;
+			double d = p.distSqr(center);
+			if (d < bestDist) {
+				bestDist = d;
+				best = p.immutable();
+			}
+		}
+		return best;
 	}
-
-	private Vec3 pos() { return entity.position(); }
 }
