@@ -161,7 +161,7 @@ public class TerrainClientGameTest implements FabricClientGameTest {
 	 * Run one goal to its end; null if it is still running after `maxTicks` of game time. Game time, because
 	 * no model is involved and a machine without a GPU for the game runs far below 20 ticks a second.
 	 */
-	private static GoalResult goal(ClientGameTestContext context, TestServerContext server, String goal, int maxTicks) {
+	static GoalResult goal(ClientGameTestContext context, TestServerContext server, String goal, int maxTicks) {
 		GoalResult old = server.computeOnServer(s -> companion(s).executor().lastResult().orElse(null));
 		server.runCommand("execute as @p run mc-companion debug goal " + goal);
 		int start = server.computeOnServer(s -> companion(s).tickCount);

@@ -94,7 +94,8 @@ on guard, and survives a save and reload. Add `-PmccPi=<pi model>` to also run
 three requests through the real `pi` backend, including one that can only be
 answered from the conversation history; `-PmccHttp=<model>` does the same against
 a local Ollama. A second test plays in a generated forest: felling whole trees,
-following over uneven ground, digging for stone and leaving a built wall alone.
+following over uneven ground, digging for stone and leaving a built wall alone. A third covers chests, fighting
+back, sleeping and dropping items on death.
 On a machine without a display, prefix the command with `xvfb-run -a`.
 
 `scripts/smoke.sh` and `scripts/walkthrough.sh` are older headless-server gates.

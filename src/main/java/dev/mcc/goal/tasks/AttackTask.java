@@ -50,13 +50,12 @@ public final class AttackTask implements GoalTask {
 		return TaskStatus.RUNNING;
 	}
 
-	/** Nearest living hostile inside the threat radius that we are willing to fight. */
+	/** Nearest visible hostile inside the threat radius that we are willing to fight. */
 	public static Monster nearestTarget(CompanionEntity e, CompanionConfig.CombatGroup c) {
 		Set<String> avoid = Set.of(c.avoidTypes);
-		return e.level().getEntitiesOfClass(Monster.class, e.getBoundingBox().inflate(c.threatRadius),
-				m -> m.isAlive() && !m.isRemoved()
-					&& !avoid.contains(BuiltInRegistries.ENTITY_TYPE.getKey(m.getType()).toString()))
-			.stream().min(Comparator.comparingDouble(m -> e.distanceToSqr(m))).orElse(null);
+		return e.hostilesInView(c.threatRadius).stream()
+			.filter(m -> !avoid.contains(BuiltInRegistries.ENTITY_TYPE.getKey(m.getType()).toString()))
+			.min(Comparator.comparingDouble(m -> e.distanceToSqr(m))).orElse(null);
 	}
 
 	@Override public void stop(CompanionEntity e) { e.navigator().stop(); }

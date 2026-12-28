@@ -7,9 +7,7 @@ import dev.mcc.goal.GoalType;
 import dev.mcc.goal.TaskStatus;
 import dev.mcc.nav.Navigator.NavStatus;
 import net.minecraft.core.BlockPos;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.ai.util.DefaultRandomPos;
-import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -49,9 +47,7 @@ public final class FleeTask implements GoalTask {
 	@Override public GoalSpec spec() { return spec; }
 
 	private Vec3 nearestHostile(CompanionEntity e) {
-		ServerLevel level = (ServerLevel) e.level();
-		return level.getEntitiesOfClass(Monster.class, e.getBoundingBox().inflate(24), m -> m.isAlive() && !m.isRemoved())
-			.stream().min(java.util.Comparator.comparingDouble(m -> e.position().distanceToSqr(m.position())))
+		return e.hostilesInView(24).stream().min(java.util.Comparator.comparingDouble(m -> e.position().distanceToSqr(m.position())))
 			.map(net.minecraft.world.entity.Entity::position).orElse(null);
 	}
 }

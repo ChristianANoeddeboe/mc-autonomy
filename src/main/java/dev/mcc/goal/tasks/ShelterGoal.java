@@ -5,19 +5,31 @@ import dev.mcc.entity.CompanionEntity;
 import dev.mcc.goal.GoalSpec;
 import dev.mcc.goal.GoalTask;
 import dev.mcc.goal.TaskStatus;
-import java.util.Optional;
+import dev.mcc.nav.Navigator.NavStatus;
+import dev.mcc.world.BlockScanner;
+import dev.mcc.world.WorldTime;
+import java.util.HashSet;
+import java.util.Set;
 import net.minecraft.core.BlockPos;
-import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
+import net.minecraft.world.phys.Vec3;
 
 /**
- * Shelter: find a bed within range and sleep until day; else wait at a high
- * light spot. Never fails hard — WAIT fallback.
+ * Spend the night: sleep in the nearest free bed it can reach until morning,
+ * going back to bed when woken; without a bed, wait where it is. Never fails.
  */
 public final class ShelterGoal implements GoalTask {
+	/** Pause between looking for a bed, so it doesn't drop straight back to sleep after being woken. */
+	private static final int RETRY_TICKS = 60;
+
 	private final GoalSpec spec;
+	private final Set<BlockPos> unreachable = new HashSet<>();
+	/** The head half of the bed it is heading for or lying in. */
 	private BlockPos bed;
-	private boolean declared;
+	private int wait;
 
 	public ShelterGoal(GoalSpec spec, CompanionEntity entity) {
 		this.spec = spec;
@@ -27,56 +39,55 @@ public final class ShelterGoal implements GoalTask {
 
 	@Override public TaskStatus tick(CompanionEntity e) {
 		Level level = e.level();
-		CompanionConfig.SleepGroup s = CompanionConfig.get().sleep;
-		boolean night = dev.mcc.world.WorldTime.isNight(level);
-
-		if (!night) {
-			if (e.isSleeping()) e.stopSleeping();
+		if (!WorldTime.isNight(level)) {
 			dev.mcc.MccMod.LOGGER.info("[MCC][shelter] day reached — DONE");
-			return TaskStatus.DONE;
+			return TaskStatus.DONE; // stop() gets it out of bed
 		}
-
-		if (bed == null) {
-			Optional<BlockPos> found = findBed(level, e.blockPosition(), s.bedRadius);
-			if (found.isPresent()) {
-				bed = found.get();
+		if (e.isSleeping()) {
+			wait = RETRY_TICKS;
+			return TaskStatus.RUNNING;
+		}
+		if (wait > 0) {
+			wait--;
+			return TaskStatus.RUNNING;
+		}
+		if (bed == null || !isFreeBed(level.getBlockState(bed))) {
+			bed = findBed(e);
+			if (bed == null) {
+				e.navigator().stop();
+				wait = RETRY_TICKS;
+				return TaskStatus.RUNNING;
 			}
 		}
-		if (bed != null) {
-			if (distTo(e, bed) > 4) {
-				e.navigator().goTo(bed, 1.0);
-			} else if (!declared) {
-				e.startSleeping(bed);
-				declared = true;
-				dev.mcc.MccMod.LOGGER.info("[MCC][shelter] sleeping at {}", bed);
-			}
-		} else if (!declared) {
+		if (e.position().distanceTo(Vec3.atBottomCenterOf(bed)) <= 3) {
 			e.navigator().stop();
-			declared = true;
-			dev.mcc.MccMod.LOGGER.info("[MCC][shelter] no bed — waiting out the night");
+			e.startSleeping(bed);
+			dev.mcc.MccMod.LOGGER.info("[MCC][shelter] sleeping at {}", bed);
+		} else if (e.navigator().status() == NavStatus.NO_PATH) {
+			unreachable.add(bed);
+			bed = null;
+			e.navigator().stop();
+		} else {
+			e.navigator().goTo(bed, 2.0, false);
 		}
 		return TaskStatus.RUNNING;
 	}
 
-	private Optional<BlockPos> findBed(Level level, BlockPos center, double radius) {
-		int r = (int) Math.ceil(radius);
-		for (int dx = -r; dx <= r; dx++)
-			for (int dy = -3; dy <= 3; dy++)
-				for (int dz = -r; dz <= r; dz++) {
-					BlockPos p = center.offset(dx, dy, dz);
-					if (level.getBlockState(p).is(BlockTags.BEDS)) return Optional.of(p);
-				}
-		return Optional.empty();
+	private BlockPos findBed(CompanionEntity e) {
+		int r = (int) Math.ceil(CompanionConfig.get().sleep.bedRadius);
+		return BlockScanner.find(e.level(), e.blockPosition(), r, 3, ShelterGoal::isFreeBed).stream()
+			.filter(p -> !unreachable.contains(p)).findFirst().orElse(null);
+	}
+
+	private static boolean isFreeBed(BlockState st) {
+		return st.getBlock() instanceof BedBlock && st.getValue(BedBlock.PART) == BedPart.HEAD && !st.getValue(BedBlock.OCCUPIED);
 	}
 
 	@Override public void stop(CompanionEntity e) {
 		e.navigator().stop();
 		if (e.isSleeping()) e.stopSleeping(); // never leave the companion lying in bed with a new job
 	}
-	@Override public String progress() { return "SHELTER bed=" + bed; }
-	@Override public GoalSpec spec() { return spec; }
 
-	private double distTo(CompanionEntity e, BlockPos p) {
-		return e.position().distanceTo(new net.minecraft.world.phys.Vec3(p.getX() + 0.5, p.getY(), p.getZ() + 0.5));
-	}
+	@Override public String progress() { return "SHELTER bed=" + (bed == null ? "none" : bed.toShortString()); }
+	@Override public GoalSpec spec() { return spec; }
 }

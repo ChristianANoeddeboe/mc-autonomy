@@ -22,6 +22,10 @@ It builds and is playable. Verified by tooling, not by a human play session:
   (fixed seed): fells whole trunks, gathers 24 logs across several trees,
   follows on foot over uneven ground, digs down to and mines stone, refuses to
   break a planks wall around its target, and serves a chat request.
+- `SurvivalClientGameTest` runs in the same command on a flat world: storing in
+  a single, nearly full and double chest, hitting back and then resuming the
+  job, ignoring monsters it cannot see, sleeping (and going back to bed when
+  woken, leaving occupied beds alone), dropping everything on death.
 - `-PmccHttp=mc-companion:9b` runs three requests through a local Ollama.
 - Adding `-PmccPi=anthropic/claude-haiku-5-5` runs three requests through the
   real `pi` backend. Those are metered model calls on the owner's account.
@@ -33,8 +37,8 @@ Not verified at all:
 - Terrain other than one oak forest: mountains, caves, water crossings, jungle
   or fancy oaks with logs higher than arm's reach (it does not pillar up; those
   logs count as unreachable).
-- Cross-dimension leash teleport, item drops on death, fighting back outside
-  guard mode, `SHELTER` (beds), `GIVE` to a chest, `MOVE_TO` from the LLM.
+- Cross-dimension leash teleport, `MOVE_TO` from the LLM, combat against several
+  moving mobs at once, a night outdoors at normal difficulty.
 
 ## Local setup that is not in the repository
 
@@ -56,14 +60,19 @@ with `xvfb-run -a -s "-screen 0 1280x720x24"`.
 
 ## Next action
 
-Extend `CompanionClientGameTest` with the remaining untested behaviour and fix
-what breaks: inventory dropped on death, fighting back when hit while in follow
-mode, `GIVE` with `target=chest`, `SHELTER` with a bed at night.
+Let the owner play-test it in a normal survival world (every test so far runs
+peaceful except for its staged fights) and fix what that turns up. Without a
+play-test, the next automated step is a night outdoors at normal difficulty in
+the terrain test: does it survive, and does it still get its work done?
 
 ## Open threads
 
 Known gaps, none started:
 
+- **Small-model planning.** With `qwen3.5:9b`, "put your logs in the chest" is
+  planned as chopping new logs and storing those (0 of 10 used the logs it
+  already carried; an extra prompt rule did not help). Fetching, storing fresh
+  logs, sleeping, guarding and chat scored 9-10 of 10, "come here" 8.
 - **Goal types without an implementation.** `SCOUT`, `EXPLORE`,
   `RETURN_TO_PLAYER`, `USE_ITEM` fall through to `GoalFactory.UnimplementedGoal`
   and `DecisionValidator` drops them from LLM plans. Implement or delete them.

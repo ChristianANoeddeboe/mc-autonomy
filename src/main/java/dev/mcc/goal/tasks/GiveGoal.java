@@ -11,16 +11,18 @@ import java.util.List;
 import java.util.Optional;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.Container;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
-import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * Give N of an item to the owner (drop ItemEntities at their feet) or to the
- * nearest chest within range. Partially delivers if we hold fewer (honest).
+ * nearest chest within range. Partially delivers if we hold fewer; fails,
+ * saying how much went in, if the chest cannot take it all.
  */
 public final class GiveGoal implements GoalTask {
 	private final GoalSpec spec;
@@ -58,8 +60,9 @@ public final class GiveGoal implements GoalTask {
 				if (e.navigator().status() == dev.mcc.nav.Navigator.NavStatus.NO_PATH) return failed("I can't get to the chest");
 				return TaskStatus.RUNNING;
 			}
-			if (!fillChest(level, chestTarget, e, give)) return TaskStatus.RUNNING;
-			dev.mcc.MccMod.LOGGER.info("[MCC][give] put {} x{} in chest at {}", itemKey(), give, chestTarget);
+			int stored = store(level, e, give);
+			dev.mcc.MccMod.LOGGER.info("[MCC][give] put {} x{} in chest at {}", itemKey(), stored, chestTarget);
+			if (stored < give) return failed("the chest is full or blocked, I put " + stored + " of " + give + " in it");
 			return TaskStatus.DONE;
 		}
 
@@ -101,32 +104,20 @@ public final class GiveGoal implements GoalTask {
 		return e.position().distanceTo(new net.minecraft.world.phys.Vec3(p.getX() + 0.5, p.getY(), p.getZ() + 0.5));
 	}
 
-	private boolean fillChest(ServerLevel level, BlockPos chestPos, CompanionEntity e, int n) {
-		BlockEntity be = level.getBlockEntity(chestPos);
-		if (!(be instanceof BaseContainerBlockEntity c)) return false;
-		List<ItemStack> stacks = e.inventory().remove(targetItem, n);
-		for (ItemStack s : stacks) {
-			ItemStack rem = s.copy();
-			for (int slot = 0; slot < c.getContainerSize() && !rem.isEmpty(); slot++) {
-				ItemStack existing = c.getItem(slot);
-				if (existing.isEmpty()) {
-					c.setItem(slot, rem);
-					rem = ItemStack.EMPTY;
-				} else if (existing.is(rem.getItem())) {
-					int room = existing.getMaxStackSize() - existing.getCount();
-					int move = Math.min(room, rem.getCount());
-					existing.setCount(existing.getCount() + move);
-					rem.setCount(rem.getCount() - move);
-					if (rem.isEmpty()) { /* done */ }
-				}
-			}
-			if (!rem.isEmpty()) {
-				// could not fully store — put the remainder back in inventory
-				e.inventory().add(rem);
-			}
+	/** Move up to n into the chest (both halves of a double one); what doesn't fit stays with us. Returns how many went in. */
+	private int store(ServerLevel level, CompanionEntity e, int n) {
+		BlockState state = level.getBlockState(chestTarget);
+		if (!(state.getBlock() instanceof ChestBlock block)) return 0;
+		Container chest = ChestBlock.getContainer(block, state, level, chestTarget, false);
+		if (chest == null) return 0; // something on top keeps it shut
+		int stored = 0;
+		for (ItemStack stack : e.inventory().remove(targetItem, n)) {
+			int size = stack.getCount();
+			ItemStack rest = HopperBlockEntity.addItem(null, chest, stack, null);
+			stored += size - rest.getCount();
+			if (!rest.isEmpty()) e.inventory().add(rest);
 		}
-		c.setChanged();
-		return true;
+		return stored;
 	}
 
 	@Override public void stop(CompanionEntity e) { e.navigator().stop(); }

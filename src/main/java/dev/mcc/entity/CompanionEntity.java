@@ -209,8 +209,10 @@ public final class CompanionEntity extends PathfinderMob {
 
 	@Override
 	public boolean hurtServer(ServerLevel level, DamageSource source, float amount) {
-		this.lastHurtTick = this.tickCount;
-		return super.hurtServer(level, source, amount);
+		boolean hurt = super.hurtServer(level, source, amount);
+		// only an attack is a reason to fight back, not a fall or a cactus
+		if (hurt && source.getEntity() instanceof net.minecraft.world.entity.monster.Monster) this.lastHurtTick = this.tickCount;
+		return hurt;
 	}
 
 	// ---- public component accessors ----------------------------------------
@@ -226,6 +228,13 @@ public final class CompanionEntity extends PathfinderMob {
 	public void setOwner(Owner o) { this.owner = o; }
 	public Optional<net.minecraft.core.BlockPos> anchor() { return Optional.ofNullable(anchor); }
 	public void setAnchor(net.minecraft.core.BlockPos p) { this.anchor = p; }
+	/** Living hostiles within `radius` that it can see; what lurks behind walls or in a cave below doesn't count. */
+	public java.util.List<net.minecraft.world.entity.monster.Monster> hostilesInView(double radius) {
+		return level().getEntitiesOfClass(net.minecraft.world.entity.monster.Monster.class,
+			getBoundingBox().inflate(radius), m -> m.isAlive() && getSensing().hasLineOfSight(m));
+	}
+
+	/** When a hostile last hurt it. */
 	public long lastHurtTick() { return lastHurtTick; }
 
 	public dev.mcc.llm.ConversationMemory memory() { return memory; }

@@ -7,7 +7,6 @@ import dev.mcc.goal.tasks.AttackTask;
 import dev.mcc.goal.tasks.EatTask;
 import dev.mcc.goal.tasks.FleeTask;
 import dev.mcc.survival.SurvivalReflex.ReflexAction;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.monster.Monster;
 
 /**
@@ -20,12 +19,8 @@ public final class SurvivalReflexApplier {
 
 	public static void tick(CompanionEntity e) {
 		CompanionConfig.CombatGroup c = CompanionConfig.get().combat;
-		ServerLevel level = (ServerLevel) e.level();
-
 		// gather hostiles
-		java.util.List<Monster> hostiles = level.getEntitiesOfClass(
-			Monster.class, e.getBoundingBox().inflate(Math.max(c.fleeRadius, c.threatRadius)),
-			m -> m.isAlive() && !m.isRemoved());
+		java.util.List<Monster> hostiles = e.hostilesInView(Math.max(c.fleeRadius, c.threatRadius));
 		double nearest = hostiles.stream()
 			.mapToDouble(m -> e.position().distanceTo(m.position()))
 			.min().orElse(Double.MAX_VALUE);
